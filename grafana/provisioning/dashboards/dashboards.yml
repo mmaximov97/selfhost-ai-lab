@@ -1,0 +1,9 @@
+apiVersion: 1
+
+providers:
+  - name: ai-lab
+    orgId: 1
+    folder: AI Lab
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

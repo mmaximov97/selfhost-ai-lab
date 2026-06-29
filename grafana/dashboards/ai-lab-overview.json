@@ -1,0 +1,97 @@
+{
+  "title": "AI Lab Overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "HTTP Requests",
+      "targets": [
+        {
+          "expr": "sum(rate(ai_lab_http_requests_total[5m])) by (route, status)"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "HTTP Errors",
+      "targets": [
+        {
+          "expr": "sum(rate(ai_lab_http_requests_total{status=~\"4..|5..\"}[5m])) by (route, status)"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "P95 HTTP Latency",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(ai_lab_http_request_duration_ms_bucket[5m])) by (le, route))"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "LLM Tokens",
+      "targets": [
+        {
+          "expr": "sum(rate(ai_lab_llm_tokens_total[5m])) by (direction, model)"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Audio Seconds",
+      "targets": [
+        {
+          "expr": "sum(rate(ai_lab_audio_seconds_total[5m])) by (direction, model)"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Jobs API Requests",
+      "targets": [
+        {
+          "expr": "sum(rate(ai_lab_http_requests_total{route=~\"/v1/jobs.*\"}[5m])) by (route, status)"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      }
+    }
+  ]
+}

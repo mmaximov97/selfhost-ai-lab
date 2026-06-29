@@ -1,0 +1,45 @@
+{
+  "name": "ai-lab",
+  "version": "0.1.0",
+  "description": "Self-hosted, OpenAI-compatible gateway for local inference (chat, STT, TTS) with API-key auth, usage metering, and Prometheus metrics.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "node dist/main.js",
+    "build": "tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "admin": "tsx src/admin/cli.ts",
+    "model:fit": "bash scripts/model-fit.sh",
+    "worker": "tsx src/jobs/worker.ts"
+  },
+  "dependencies": {
+    "@fastify/cors": "^11.0.0",
+    "@fastify/multipart": "^9.0.3",
+    "@fastify/static": "^8.3.0",
+    "better-sqlite3": "^11.8.1",
+    "bullmq": "^5.34.5",
+    "commander": "^13.1.0",
+    "dockerode": "^5.0.0",
+    "fastify": "^5.2.1",
+    "fastify-plugin": "^5.0.1",
+    "ioredis": "^5.5.0",
+    "msgpackr": "^2.0.4",
+    "nanoid": "^5.0.9",
+    "pino": "^9.6.0",
+    "prom-client": "^15.1.3",
+    "undici": "^8.5.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/dockerode": "^4.0.1",
+    "@types/node": "^22.13.10",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8",
+    "yaml": "^2.9.0"
+  }
+}

@@ -1,0 +1,17 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.local
+.initial-api-key.json
+data/
+/models/
+logs/
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+.obsidian/
+
+# Playwright MCP session artifacts (screenshots, snapshots, console logs)
+.playwright-mcp/

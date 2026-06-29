@@ -1,0 +1,236 @@
+openapi: 3.1.0
+info:
+  title: AI Lab API
+  version: "1.0"
+  description: >
+    Self-hosted OpenAI-compatible gateway. Routes chat/STT/TTS to local
+    inference backends. All /v1 endpoints require a Bearer API key with the
+    appropriate scope (chat, stt, tts, voice_clone, admin).
+servers:
+  - url: http://localhost:8080
+    description: Local
+  - url: https://ai-lab.example.com
+    description: Public (replace with your own domain)
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: "API key as a Bearer token: Authorization: Bearer ailab_..."
+  schemas:
+    Job:
+      type: object
+      properties:
+        id: { type: string, example: job_abc123 }
+        object: { type: string, example: job }
+        type: { type: string, example: audio.speech }
+        status: { type: string, enum: [queued, running, succeeded, failed] }
+        result: { type: object, nullable: true }
+        error: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            message: { type: string }
+            code: { type: string }
+paths:
+  /v1/chat/completions:
+    post:
+      summary: "Chat completion (scope: chat)"
+      description: >
+        OpenAI-compatible. Models: local/agent (Qwen3.6-35B-A3B, 128k context, tools + reasoning),
+        local/fast. Set stream: true for SSE. Tool calling: pass tools/tool_choice (local/agent).
+        local/agent is a reasoning model, so for tool use send chat_template_kwargs:
+        {enable_thinking: false} or a generous max_tokens, else reasoning consumes the budget.
+        Fast-path/slow-path: if the llama backend is active and the queue is idle you get a sync 200
+        completion; otherwise the request is queued and you get 202 + a job envelope — poll /v1/jobs/{id}.
+        (The GPU is exclusive; llama may be swapped out for speaches/xtts.)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, messages]
+              properties:
+                model: { type: string, example: local/agent }
+                messages:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      role: { type: string, example: user }
+                      content: { type: string }
+                stream: { type: boolean }
+                max_tokens: { type: integer }
+                temperature: { type: number }
+                tools: { type: array, description: "OpenAI tool/function definitions (local/agent)" }
+                tool_choice: { description: "auto | required | none | {type: function, ...}" }
+                chat_template_kwargs:
+                  type: object
+                  description: "Backend chat-template options, e.g. {enable_thinking: false} to skip Qwen3.6 reasoning"
+      responses:
+        "200": { description: "Sync completion (JSON or text/event-stream) — llama backend active" }
+        "202": { description: "Async job (slow-path: llama not active or queue busy) — poll /v1/jobs/{id}", content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "401": { description: Unauthorized, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "503": { description: Backend unavailable }
+  /v1/audio/transcriptions:
+    post:
+      summary: "Transcribe audio, synchronous (scope: stt)"
+      description: Multipart upload. Requires the speaches backend active; for long audio use the async route.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                model: { type: string, example: Systran/faster-whisper-large-v3 }
+                language: { type: string, example: ru }
+                diarize: { type: boolean, default: false, description: "Annotate each segment with speaker label (SPEAKER_00, SPEAKER_01, …). Adds ~20–60% processing time." }
+      responses:
+        "200":
+          description: Transcription result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  text: { type: string }
+                  segments:
+                    type: array
+                    description: "Present only when diarize=true"
+                    items:
+                      type: object
+                      properties:
+                        start: { type: number }
+                        end: { type: number }
+                        text: { type: string }
+                        speaker: { type: string, nullable: true, example: "SPEAKER_00" }
+        "503": { description: STT backend not active }
+  /v1/audio/transcriptions/async:
+    post:
+      summary: "Transcribe audio, async job (scope: stt)"
+      description: Multipart upload, returns a job. Poll /v1/jobs/{id}. Preferred for clips over a few minutes.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                model: { type: string }
+                language: { type: string }
+                diarize: { type: boolean, default: false, description: "Annotate segments with speaker labels (worker activates speaches and runs both transcription and diarization)." }
+      responses:
+        "202": { description: Job, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+  /v1/audio/speech:
+    post:
+      summary: "Text-to-speech (scope: tts)"
+      description: >
+        model=local/piper synthesizes synchronously and returns audio bytes.
+        model=local/xtts enqueues an async audio.speech job (202) — poll
+        /v1/jobs/{id} then GET /v1/jobs/{id}/output. For XTTS, voice is either a
+        cloned profile id (vpc_..., also requires scope voice_clone and the
+        profile must belong to your project) or a built-in speaker
+        (male, calm_female, female). Optional tuning - speed, temperature,
+        repetition_penalty.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [voice, input]
+              properties:
+                model: { type: string, default: local/piper, example: local/xtts }
+                voice: { type: string, example: vpc_Em2nVMd9_Hhr }
+                input: { type: string, maxLength: 5000 }
+                language: { type: string, default: ru }
+                response_format: { type: string, example: wav }
+                speed: { type: number, minimum: 0.5, maximum: 2 }
+                temperature: { type: number, minimum: 0, maximum: 1 }
+                repetition_penalty: { type: number }
+      responses:
+        "200": { description: Audio bytes (Piper path) }
+        "202": { description: Job (XTTS path), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "403": { description: vpc_ voice without voice_clone scope or cross-project }
+        "404": { description: vpc_ profile not found }
+        "503": { description: "Piper path: speaches backend not active — activate it or use model=local/xtts" }
+  /v1/models:
+    get:
+      summary: List model aliases
+      responses:
+        "200": { description: "{ object: list, data: [...] }" }
+  /v1/jobs:
+    post:
+      summary: Create an async job
+      description: "Generic job creation. type: chat.completion | audio.transcription | audio.speech | voice.clone.speech. Scope matches the job type."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type, request]
+              properties:
+                type: { type: string, example: voice.clone.speech }
+                request: { type: object }
+      responses:
+        "202": { description: Job, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+  /v1/jobs/{id}:
+    get:
+      summary: Get job status
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Job, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "404": { description: Not found }
+  /v1/jobs/{id}/output:
+    get:
+      summary: Download a job's audio output
+      description: Only for succeeded audio.speech / voice.clone.speech jobs.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Audio file (audio/wav) }
+        "409": { description: Job not succeeded yet }
+        "422": { description: Job type has no file output }
+  /v1/voice-profiles:
+    post:
+      summary: "Create a cloned voice profile (scope: voice_clone)"
+      description: Multipart upload of a 3–30s reference clip.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [name, file]
+              properties:
+                name: { type: string }
+                file: { type: string, format: binary }
+      responses:
+        "201": { description: "Created profile with id vpc_..." }
+    get:
+      summary: "List your project's voice profiles (scope: voice_clone)"
+      responses:
+        "200": { description: "{ object: list, data: [...] }" }
+  /v1/voice-profiles/{id}:
+    delete:
+      summary: "Delete a voice profile (scope: voice_clone)"
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "204": { description: Deleted }
+        "403": { description: Another project's profile }
+        "404": { description: Not found }

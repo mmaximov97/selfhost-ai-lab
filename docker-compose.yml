@@ -1,0 +1,238 @@
+services:
+  gateway:
+    restart: unless-stopped
+    build: .
+    env_file:
+      - .env.example
+      - path: .env
+        required: false
+    environment:
+      AI_LAB_HOST: 0.0.0.0
+      AI_LAB_REDIS_URL: redis://redis:6379
+      MODEL_MANAGER_URL: http://model-manager:8090
+      XTTS_BASE_URL: http://xtts:8020
+      FISH_SPEECH_BASE_URL: http://fish-speech:8080
+      AI_LAB_VOICE_PROFILES_DIR: /app/data/voice-profiles
+    ports:
+      - "${AI_LAB_BIND_ADDR:-127.0.0.1}:${AI_LAB_PORT:-8080}:8080"
+    volumes:
+      - ai-lab-data:/app/data
+      - ai-lab-logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      ai-lab:
+        ipv4_address: 172.20.0.10
+        aliases:
+          - gateway
+
+  worker:
+    restart: unless-stopped
+    build: .
+    command: ["node", "dist/jobs/worker.js"]
+    env_file:
+      - .env.example
+      - path: .env
+        required: false
+    environment:
+      AI_LAB_REDIS_URL: redis://redis:6379
+      MODEL_MANAGER_URL: http://model-manager:8090
+      XTTS_BASE_URL: http://xtts:8020
+      FISH_SPEECH_BASE_URL: http://fish-speech:8080
+      AI_LAB_VOICE_PROFILES_DIR: /app/data/voice-profiles
+    volumes:
+      - ai-lab-data:/app/data
+      - ai-lab-logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - ai-lab
+
+  redis:
+    restart: unless-stopped
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - redis-data:/data
+    networks:
+      - ai-lab
+
+  model-manager:
+    build:
+      context: .
+      dockerfile: src/model-manager/Dockerfile
+    # SECURITY: model-manager mounts the host Docker socket and runs as root so it can
+    # start/stop the backend containers (GPU swap strategy). This grants it root-equivalent
+    # control of the host. Only run it on a host you trust. See SECURITY.md.
+    user: root
+    environment:
+      MODEL_MANAGER_PROFILE: ${MODEL_MANAGER_PROFILE:-constrained_gpu}
+      LLAMA_CONTAINER: ${COMPOSE_PROJECT_NAME:-ai-lab}-llama-1
+      XTTS_CONTAINER: ${COMPOSE_PROJECT_NAME:-ai-lab}-xtts-1
+      FISH_CONTAINER: ${COMPOSE_PROJECT_NAME:-ai-lab}-fish-speech-1
+      SPEACHES_CONTAINER: ${COMPOSE_PROJECT_NAME:-ai-lab}-speaches-1
+      LLAMA_NGL: ${LLAMA_NGL:-33}
+      LLAMA_HEALTHZ_URL: http://llama:8080/health
+      XTTS_HEALTHZ_URL: http://xtts:8020/docs
+      FISH_HEALTHZ_URL: http://fish-speech:8080/v1/health
+      SPEACHES_HEALTHZ_URL: http://speaches:8000/health
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - ai-lab
+    restart: unless-stopped
+
+  xtts:
+    image: daswer123/xtts-api-server:latest
+    volumes:
+      - ai-lab-data:/app/data
+      - xtts-models:/app/xtts_models
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+    networks:
+      - ai-lab
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    profiles:
+      - models
+
+  llama:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    profiles: ["models"]
+    # NOTE: the flags below are tuned for a 6 GB GTX 1660 running a MoE model split
+    # across GPU+CPU (-ngl 99 --n-cpu-moe 99, q8_0 KV cache, 128k ctx). Adjust
+    # --ctx-size, -ngl, and the cache types to fit YOUR GPU. See docs/setup.md §4.
+    command: ["-m", "/models/llm/active.gguf", "--host", "0.0.0.0", "--port", "8080", "--ctx-size", "131072", "-ngl", "99", "--n-cpu-moe", "99", "--jinja", "--parallel", "1", "--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--no-warmup"]
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+    volumes:
+      # Host directory holding your GGUF model(s); the llama container expects an
+      # `active.gguf` inside it (see docs/setup.md §4). Override path via LLAMA_MODELS_DIR.
+      - ${LLAMA_MODELS_DIR:-./models/llm}:/models/llm
+    networks:
+      - ai-lab
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  fish-speech:
+    image: fishaudio/fish-speech:latest
+    entrypoint: ["/app/.venv/bin/python", "tools/api_server.py"]
+    command:
+      - "--listen"
+      - "0.0.0.0:8080"
+      - "--llama-checkpoint-path"
+      - "checkpoints/openaudio-s1-mini"
+      - "--decoder-checkpoint-path"
+      - "checkpoints/openaudio-s1-mini/codec.pth"
+      - "--decoder-config-name"
+      - "modded_dac_vq"
+      # Runs on CPU by default (the single GPU is reserved for llama/speaches via the
+      # model-manager swap strategy). Change to "cuda" if you have a spare GPU.
+      - "--device"
+      - "cpu"
+    volumes:
+      - fish-speech-models:/app/checkpoints
+      - fish-speech-refs:/app/references
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+    networks:
+      - ai-lab
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    profiles:
+      - models
+
+  speaches:
+    image: ghcr.io/speaches-ai/speaches:0.9.0-rc.3-cuda
+    volumes:
+      - speaches-cache:/home/ubuntu/.cache/huggingface
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      # NOTE: int8_float32 is a workaround specific to the GTX 1660 (TU116), which has broken
+      # FP16: int8 / int8_float16 / float16 produce NaN -> Whisper collapses to hallucinated
+      # subtitles on clean speech; float32 weights OOM on 6GB. int8_float32 = int8 weights
+      # (~1.5GB) + FP32 compute (correct on Turing). On most other GPUs, prefer `float16` (or
+      # `int8_float16`) for speed. Override with WHISPER__COMPUTE_TYPE in .env.
+      - WHISPER__COMPUTE_TYPE=${WHISPER_COMPUTE_TYPE:-int8_float32}
+      - WHISPER__TTL=3600
+      # Host driver is 535 (CUDA 12.2); image ships CUDA 12.6 forward-compat libcuda in
+      # /usr/local/cuda/compat which ldconfig resolves first. Forward compat is unsupported on
+      # consumer GeForce (GTX 1660) → cudaErrorCompatNotSupportedOnDevice (804) → silent CPU fallback.
+      # Prepend the host driver dir so the real libcuda.so.1 wins and the GPU is used.
+      - LD_LIBRARY_PATH=/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
+    networks:
+      - ai-lab
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    profiles:
+      - models
+
+  prometheus:
+    restart: unless-stopped
+    image: prom/prometheus:v2.55.1
+    profiles: ["observability"]
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${AI_LAB_OBSERVABILITY_BIND_ADDR:-127.0.0.1}:${AI_LAB_PROMETHEUS_PORT:-9090}:9090"
+    links:
+      - gateway
+    networks:
+      - ai-lab
+
+  grafana:
+    restart: unless-stopped
+    image: grafana/grafana:11.5.2
+    profiles: ["observability"]
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "${AI_LAB_OBSERVABILITY_BIND_ADDR:-127.0.0.1}:${AI_LAB_GRAFANA_PORT:-3000}:3000"
+    networks:
+      - ai-lab
+
+networks:
+  ai-lab:
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+volumes:
+  ai-lab-data:
+  ai-lab-logs:
+  redis-data:
+  prometheus-data:
+  grafana-data:
+  xtts-models:
+  fish-speech-models:
+  fish-speech-refs:
+  speaches-cache:
