@@ -323,4 +323,29 @@ describe("worker processor: audio.transcription", () => {
     expect(result.diarization_skipped).toBe(true)
     expect(result.diarization_error).toContain("out of memory")
   })
+
+  it("offsets segment timestamps by chunk start across chunks (with diarization)", async () => {
+    const repos = makeRepos()
+    const project = repos.projects.create("test")
+    const job = repos.jobs.create(project.id, "audio.transcription", {
+      filePath: "/tmp/nope.m4a", filename: "a.m4a", diarize: true,
+    })
+    mockProbeAudio.mockResolvedValue({ durationSec: 300, silencePoints: [] }) // -> [0,120],[120,240],[240,300]
+    mockExtractChunk.mockResolvedValue(undefined)
+    mockTranscribeFile
+      .mockResolvedValueOnce({ text: "one", segments: [{ start: 1, end: 5, text: "one" }] })
+      .mockResolvedValueOnce({ text: "two", segments: [{ start: 2, end: 6, text: "two" }] })
+      .mockResolvedValueOnce({ text: "three", segments: [{ start: 3, end: 7, text: "three" }] })
+    mockUnloadModel.mockResolvedValue(undefined)
+    mockDiarizeFile.mockResolvedValue([{ start: 0, end: 300, speaker: "SPEAKER_00" }])
+
+    await makeProcessor(repos)({ data: { jobId: job.id, type: "audio.transcription" }, id: "q6" } as any)
+
+    const result = repos.jobs.find(job.id)?.result as { segments: { start: number; text: string }[] }
+    // second chunk starts at 120, so its segment (local start 2) must be at absolute 122
+    const second = result.segments.find((s) => s.text === "two")
+    expect(second?.start).toBe(122)
+    const third = result.segments.find((s) => s.text === "three")
+    expect(third?.start).toBe(243)
+  })
 })

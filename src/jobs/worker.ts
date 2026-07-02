@@ -75,12 +75,12 @@ export function createWorkerProcessor(deps: ProcessorDeps) {
             const texts: string[] = []
             const segments: TranscriptSegment[] = []
             for (const chunk of chunks) {
-              const chunkPath = `${req.filePath}.chunk${chunk.index}${ext}`
+              const chunkPath = `${req.filePath}.chunk${chunk.index}.wav`
               chunkPaths.push(chunkPath)
               await extractChunk(req.filePath, chunk.startSec, chunk.endSec, chunkPath)
               const part = await whisper.transcribeFile(
                 chunkPath,
-                `audio${ext}`,
+                "audio.wav",
                 backendModel,
                 req.language,
                 req.vad_filter ?? true,
@@ -122,6 +122,13 @@ export function createWorkerProcessor(deps: ProcessorDeps) {
 
             await fs.unlink(req.filePath).catch(() => {})
             repos.jobs.markSucceeded(jobId, result)
+          } catch (err) {
+            // Terminal failure: remove the source upload so it doesn't leak. On a 503 the job
+            // will be retried by BullMQ, so keep the source for the retry.
+            if (!(err instanceof ApiError && err.statusCode === 503)) {
+              await fs.unlink(req.filePath).catch(() => {})
+            }
+            throw err
           } finally {
             // Always remove temp chunks (regenerated on every attempt); leave the source in place
             // on a thrown 503 so BullMQ can retry it.

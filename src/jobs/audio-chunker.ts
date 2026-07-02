@@ -45,6 +45,7 @@ export function planChunks(
     if (targetEnd >= durationSec) {
       end = durationSec;
     } else {
+      // p > start + 1: defensive minimum-chunk guard (unreachable with default params, only matters for very small custom targetSec/searchSec).
       const candidates = silencePoints.filter(
         (p) => p > start + 1 && p >= targetEnd - searchSec && p <= targetEnd + searchSec && p < durationSec,
       );
@@ -118,6 +119,7 @@ export async function extractChunk(
   endSec: number,
   outPath: string,
 ): Promise<void> {
+  // -ss/-to before -i are input options (measured on the source timeline); pcm_s16le re-encode guarantees exact boundaries.
   await execFileAsync("ffmpeg", [
     "-y",
     "-ss", String(startSec),
