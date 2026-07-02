@@ -1,3 +1,8 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
 export interface ChunkPlan {
   index: number;
   startSec: number;
@@ -80,4 +85,47 @@ export function parseFfmpegSilence(stderr: string): number[] {
   }
 
   return midpoints;
+}
+
+/** Probe an audio file for its duration and silence midpoints in one ffmpeg pass + one ffprobe. */
+export async function probeAudio(filePath: string): Promise<{ durationSec: number; silencePoints: number[] }> {
+  const { stdout } = await execFileAsync("ffprobe", [
+    "-v", "error",
+    "-show_entries", "format=duration",
+    "-of", "default=nw=1:nk=1",
+    filePath,
+  ]);
+  const durationSec = Number(stdout.trim());
+  if (!Number.isFinite(durationSec) || durationSec <= 0) {
+    throw new Error(`ffprobe returned invalid duration for ${filePath}: ${stdout.trim()}`);
+  }
+
+  // silencedetect writes to stderr; a null muxer means we don't produce an output file.
+  const { stderr } = await execFileAsync("ffmpeg", [
+    "-i", filePath,
+    "-af", "silencedetect=noise=-30dB:d=0.5",
+    "-f", "null",
+    "-",
+  ]);
+
+  return { durationSec, silencePoints: parseFfmpegSilence(stderr) };
+}
+
+/** Extract [startSec, endSec) from filePath into outPath (re-encoded to 16 kHz mono wav for speaches). */
+export async function extractChunk(
+  filePath: string,
+  startSec: number,
+  endSec: number,
+  outPath: string,
+): Promise<void> {
+  await execFileAsync("ffmpeg", [
+    "-y",
+    "-ss", String(startSec),
+    "-to", String(endSec),
+    "-i", filePath,
+    "-ac", "1",
+    "-ar", "16000",
+    "-c:a", "pcm_s16le",
+    outPath,
+  ]);
 }
