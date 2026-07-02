@@ -72,6 +72,20 @@ export class WhisperClient {
     this.loadedModels.add(modelId)
   }
 
+  /** Unload a model from speaches to free VRAM (e.g. before running diarization). */
+  async unloadModel(modelId: string): Promise<void> {
+    const encoded = encodeURIComponent(modelId)
+    try {
+      await undiciFetch(`${this.baseUrl}/v1/models/${encoded}`, {
+        method: "DELETE",
+        dispatcher: sttDispatcher,
+      })
+    } catch {
+      // Best-effort: the transcript is already captured; a failed unload is non-fatal.
+    }
+    this.loadedModels.delete(modelId)
+  }
+
   async transcribeFile(
     filePath: string,
     filename: string,
