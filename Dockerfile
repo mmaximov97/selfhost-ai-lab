@@ -18,6 +18,9 @@ WORKDIR /app
 ENV NODE_ENV=production
 COPY package.json ./
 COPY --from=prod-deps /app/node_modules ./node_modules
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 USER node
 COPY --chown=node:node --from=build /app/dist ./dist
 EXPOSE 8080
