@@ -8,7 +8,7 @@ import { createRepositories, type ProjectRecord } from "../db/repositories.js";
 type Repositories = ReturnType<typeof createRepositories>;
 type MaybePromise<T> = T | Promise<T>;
 
-const validBackends = ["llama"] as const;
+const validBackends = ["llama", "whisper", "piper"] as const;
 
 function printJson(value: unknown) {
   console.log(JSON.stringify(value, null, 2));
@@ -102,10 +102,10 @@ export function createAdminProgram(options: AdminProgramOptions): Command {
         backendModel: string,
         commandOptions: { backend: string; capabilities: string },
       ) => {
-        parseBackend(commandOptions.backend);
+        const backend = parseBackend(commandOptions.backend);
         const capabilities = parseCapabilities(commandOptions.capabilities);
         const alias = await options.withRepositories((repos) => {
-          repos.modelAliases.upsert(publicName, backendModel, capabilities);
+          repos.modelAliases.upsert(publicName, backendModel, capabilities, backend);
           return repos.modelAliases.find(publicName);
         });
 

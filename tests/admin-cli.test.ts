@@ -145,4 +145,27 @@ describe("admin CLI", () => {
       ]),
     ).rejects.toThrow("Invalid backend: openai");
   });
+
+  it("upserts a whisper-backend STT alias", async () => {
+    db = createDatabase(":memory:");
+    const repos = createRepositories(db);
+    const outputs: unknown[] = [];
+
+    await runAdminCommand(repos, outputs, [
+      "upsert-model-alias",
+      "local/whisper",
+      "Systran/faster-whisper-large-v3",
+      "--backend",
+      "whisper",
+      "--capabilities",
+      "stt",
+    ]);
+
+    expect(outputs[0]).toMatchObject({
+      publicName: "local/whisper",
+      backend: "whisper",
+      backendModel: "Systran/faster-whisper-large-v3",
+      capabilities: ["stt"],
+    });
+  });
 });

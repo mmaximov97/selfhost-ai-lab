@@ -401,7 +401,7 @@ export function createRepositories(db: SqliteDatabase) {
       },
     },
     modelAliases: {
-      upsert(publicName: string, backendModel: string, capabilities: string[]) {
+      upsert(publicName: string, backendModel: string, capabilities: string[], backend: Backend = "llama") {
         db.prepare(
           `
             INSERT INTO model_aliases (
@@ -422,7 +422,7 @@ export function createRepositories(db: SqliteDatabase) {
         ).run(
           `mdl_${nanoid(12)}`,
           publicName,
-          "llama",
+          backend,
           backendModel,
           JSON.stringify(capabilities),
           nowIso(),
