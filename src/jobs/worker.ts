@@ -13,7 +13,8 @@ import { ApiError } from "../errors.js"
 import { audioSpeechSchema } from "./job-types.js"
 import type { JobQueuePayload } from "./job-service.js"
 import type { createRepositories as ReposType } from "../db/repositories.js"
-import { mergeTranscriptWithDiarization, type AnnotatedSegment } from "./diarization.js"
+import { mergeTranscriptWithDiarization, type AnnotatedSegment, type TranscriptSegment } from "./diarization.js"
+import { planChunks, probeAudio, extractChunk } from "./audio-chunker.js"
 
 interface ProcessorDeps {
   repos: ReturnType<typeof ReposType>
@@ -57,23 +58,75 @@ export function createWorkerProcessor(deps: ProcessorDeps) {
             vad_filter?: boolean
             diarize?: boolean
           }
-          const model = req.model ?? "Systran/faster-whisper-large-v3"
-          await whisper.ensureModel(model)
+          // #1 resolve public alias -> backend model id; large-v3 is the fixed default.
+          const backendModel =
+            (req.model ? repos.modelAliases.find(req.model)?.backendModel : undefined) ??
+            "Systran/faster-whisper-large-v3"
+          await whisper.ensureModel(backendModel)
+
           const ext = path.extname(req.filename ?? req.filePath) || ".bin"
-          const audioFilename = `audio${ext}`
-          const transcript = await whisper.transcribeFile(req.filePath, audioFilename, model, req.language, req.vad_filter ?? true)
 
-          let result: { text: string; segments?: AnnotatedSegment[] } = { text: transcript.text }
-          if (req.diarize) {
-            const diarizationSegments = await whisper.diarizeFile(req.filePath, audioFilename)
-            result = {
-              text: transcript.text,
-              segments: mergeTranscriptWithDiarization(transcript.segments, diarizationSegments),
+          // #2 chunk long audio so no single request exceeds the GPU's activation-buffer limit.
+          const { durationSec, silencePoints } = await probeAudio(req.filePath)
+          const chunks = planChunks(durationSec, silencePoints)
+          const chunkPaths: string[] = []
+
+          try {
+            const texts: string[] = []
+            const segments: TranscriptSegment[] = []
+            for (const chunk of chunks) {
+              const chunkPath = `${req.filePath}.chunk${chunk.index}${ext}`
+              chunkPaths.push(chunkPath)
+              await extractChunk(req.filePath, chunk.startSec, chunk.endSec, chunkPath)
+              const part = await whisper.transcribeFile(
+                chunkPath,
+                `audio${ext}`,
+                backendModel,
+                req.language,
+                req.vad_filter ?? true,
+              )
+              if (part.text.trim()) texts.push(part.text.trim())
+              for (const seg of part.segments) {
+                segments.push({
+                  start: seg.start + chunk.startSec,
+                  end: seg.end + chunk.startSec,
+                  text: seg.text,
+                })
+              }
             }
-          }
 
-          await fs.unlink(req.filePath).catch(() => {})
-          repos.jobs.markSucceeded(jobId, result)
+            let result: {
+              text: string
+              segments?: AnnotatedSegment[]
+              diarization_skipped?: true
+              diarization_error?: string
+            } = { text: texts.join(" ") }
+
+            // #3 diarization runs as a SEPARATE pass after whisper is unloaded (VRAM freed),
+            // over the whole file (speaker labels must be consistent). Degrade gracefully.
+            if (req.diarize) {
+              await whisper.unloadModel(backendModel)
+              try {
+                const audioFilename = `audio${ext}`
+                const diarizationSegments = await whisper.diarizeFile(req.filePath, audioFilename)
+                result = {
+                  text: result.text,
+                  segments: mergeTranscriptWithDiarization(segments, diarizationSegments),
+                }
+              } catch (diarErr) {
+                result.diarization_skipped = true
+                result.diarization_error =
+                  diarErr instanceof Error ? diarErr.message : String(diarErr)
+              }
+            }
+
+            await fs.unlink(req.filePath).catch(() => {})
+            repos.jobs.markSucceeded(jobId, result)
+          } finally {
+            // Always remove temp chunks (regenerated on every attempt); leave the source in place
+            // on a thrown 503 so BullMQ can retry it.
+            await Promise.all(chunkPaths.map((p) => fs.unlink(p).catch(() => {})))
+          }
           break
         }
 

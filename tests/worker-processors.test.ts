@@ -26,6 +26,30 @@ vi.mock("../src/clients/xtts-client.js", async (importActual) => {
   }
 })
 
+const mockEnsureModel = vi.fn()
+const mockTranscribeFile = vi.fn()
+const mockUnloadModel = vi.fn()
+const mockDiarizeFile = vi.fn()
+vi.mock("../src/clients/whisper-client.js", () => ({
+  WhisperClient: vi.fn().mockImplementation(() => ({
+    ensureModel: mockEnsureModel,
+    transcribeFile: mockTranscribeFile,
+    unloadModel: mockUnloadModel,
+    diarizeFile: mockDiarizeFile,
+  })),
+}))
+
+// vi.hoisted ensures these are initialized before vi.mock factories run (factory uses them
+// directly in the return value, not inside a lazy nested closure like the other mocks).
+const { mockProbeAudio, mockExtractChunk } = vi.hoisted(() => ({
+  mockProbeAudio: vi.fn(),
+  mockExtractChunk: vi.fn(),
+}))
+vi.mock("../src/jobs/audio-chunker.js", async (importActual) => {
+  const actual = await importActual<typeof import("../src/jobs/audio-chunker.js")>()
+  return { ...actual, probeAudio: mockProbeAudio, extractChunk: mockExtractChunk }
+})
+
 function makeRepos() {
   return createRepositories(createDatabase(":memory:"))
 }
@@ -180,5 +204,123 @@ describe("worker processor: audio.speech", () => {
     await expect(
       makeProcessor(repos)({ data: { jobId: job.id, type: "audio.speech" }, id: "q3" } as any),
     ).rejects.toThrow("XTTS backend is unavailable")
+  })
+})
+
+describe("worker processor: audio.transcription", () => {
+  function makeProcessor(repos: ReturnType<typeof makeRepos>) {
+    return createWorkerProcessor({
+      repos,
+      modelManager: { activate: vi.fn().mockResolvedValue(undefined), status: vi.fn() } as any,
+      llamaBaseUrl: "http://llama:8081",
+      whisperBaseUrl: "http://speaches:8000",
+      xttsBaseUrl: "http://xtts:8082",
+      fishSpeechBaseUrl: "http://fish-speech:8080",
+      voiceProfilesDir: "/tmp/ai-lab-test-outputs",
+    })
+  }
+
+  it("resolves the model alias and transcribes a single short chunk", async () => {
+    const repos = makeRepos()
+    const project = repos.projects.create("test")
+    repos.modelAliases.upsert("local/whisper", "Systran/faster-whisper-large-v3", ["stt"], "whisper")
+    const job = repos.jobs.create(project.id, "audio.transcription", {
+      filePath: "/tmp/nope.m4a", filename: "a.m4a", model: "local/whisper",
+    })
+
+    mockProbeAudio.mockResolvedValue({ durationSec: 90, silencePoints: [] })
+    mockExtractChunk.mockResolvedValue(undefined)
+    mockTranscribeFile.mockResolvedValue({ text: "hello world", segments: [{ start: 0, end: 2, text: "hello world" }] })
+
+    await makeProcessor(repos)({ data: { jobId: job.id, type: "audio.transcription" }, id: "q1" } as any)
+
+    expect(mockEnsureModel).toHaveBeenCalledWith("Systran/faster-whisper-large-v3")
+    expect(mockTranscribeFile).toHaveBeenCalledTimes(1)
+    const result = repos.jobs.find(job.id)?.result as { text: string }
+    expect(result.text).toBe("hello world")
+  })
+
+  it("defaults to large-v3 when no alias matches", async () => {
+    const repos = makeRepos()
+    const project = repos.projects.create("test")
+    const job = repos.jobs.create(project.id, "audio.transcription", {
+      filePath: "/tmp/nope.m4a", filename: "a.m4a",
+    })
+    mockProbeAudio.mockResolvedValue({ durationSec: 90, silencePoints: [] })
+    mockExtractChunk.mockResolvedValue(undefined)
+    mockTranscribeFile.mockResolvedValue({ text: "x", segments: [] })
+
+    await makeProcessor(repos)({ data: { jobId: job.id, type: "audio.transcription" }, id: "q2" } as any)
+
+    expect(mockEnsureModel).toHaveBeenCalledWith("Systran/faster-whisper-large-v3")
+  })
+
+  it("concatenates text and offsets segment timestamps across chunks", async () => {
+    const repos = makeRepos()
+    const project = repos.projects.create("test")
+    const job = repos.jobs.create(project.id, "audio.transcription", {
+      filePath: "/tmp/nope.m4a", filename: "a.m4a",
+    })
+    mockProbeAudio.mockResolvedValue({ durationSec: 300, silencePoints: [] }) // -> [0,120],[120,240],[240,300]
+    mockExtractChunk.mockResolvedValue(undefined)
+    mockTranscribeFile
+      .mockResolvedValueOnce({ text: "one", segments: [{ start: 0, end: 5, text: "one" }] })
+      .mockResolvedValueOnce({ text: "two", segments: [{ start: 0, end: 5, text: "two" }] })
+      .mockResolvedValueOnce({ text: "three", segments: [{ start: 0, end: 5, text: "three" }] })
+
+    await makeProcessor(repos)({ data: { jobId: job.id, type: "audio.transcription" }, id: "q3" } as any)
+
+    expect(mockTranscribeFile).toHaveBeenCalledTimes(3)
+    const result = repos.jobs.find(job.id)?.result as { text: string }
+    expect(result.text).toBe("one two three")
+    expect(repos.jobs.find(job.id)?.status).toBe("succeeded")
+  })
+
+  it("unloads whisper before diarizing and merges speakers", async () => {
+    const repos = makeRepos()
+    const project = repos.projects.create("test")
+    const job = repos.jobs.create(project.id, "audio.transcription", {
+      filePath: "/tmp/nope.m4a", filename: "a.m4a", diarize: true,
+    })
+    const callOrder: string[] = []
+    mockProbeAudio.mockResolvedValue({ durationSec: 90, silencePoints: [] })
+    mockExtractChunk.mockResolvedValue(undefined)
+    mockTranscribeFile.mockImplementation(async () => {
+      callOrder.push("transcribe")
+      return { text: "hi", segments: [{ start: 0, end: 4, text: "hi" }] }
+    })
+    mockUnloadModel.mockImplementation(async () => { callOrder.push("unload") })
+    mockDiarizeFile.mockImplementation(async () => {
+      callOrder.push("diarize")
+      return [{ start: 0, end: 4, speaker: "SPEAKER_00" }]
+    })
+
+    await makeProcessor(repos)({ data: { jobId: job.id, type: "audio.transcription" }, id: "q4" } as any)
+
+    expect(callOrder).toEqual(["transcribe", "unload", "diarize"])
+    const result = repos.jobs.find(job.id)?.result as { segments: { speaker: string | null }[] }
+    expect(result.segments[0].speaker).toBe("SPEAKER_00")
+  })
+
+  it("degrades gracefully when diarization fails", async () => {
+    const repos = makeRepos()
+    const project = repos.projects.create("test")
+    const job = repos.jobs.create(project.id, "audio.transcription", {
+      filePath: "/tmp/nope.m4a", filename: "a.m4a", diarize: true,
+    })
+    mockProbeAudio.mockResolvedValue({ durationSec: 90, silencePoints: [] })
+    mockExtractChunk.mockResolvedValue(undefined)
+    mockTranscribeFile.mockResolvedValue({ text: "hi", segments: [{ start: 0, end: 4, text: "hi" }] })
+    mockUnloadModel.mockResolvedValue(undefined)
+    mockDiarizeFile.mockRejectedValue(new Error("CUDA out of memory"))
+
+    await makeProcessor(repos)({ data: { jobId: job.id, type: "audio.transcription" }, id: "q5" } as any)
+
+    const dbJob = repos.jobs.find(job.id)
+    expect(dbJob?.status).toBe("succeeded")
+    const result = dbJob?.result as { text: string; diarization_skipped?: boolean; diarization_error?: string }
+    expect(result.text).toBe("hi")
+    expect(result.diarization_skipped).toBe(true)
+    expect(result.diarization_error).toContain("out of memory")
   })
 })
