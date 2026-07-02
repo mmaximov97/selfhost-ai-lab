@@ -102,11 +102,13 @@ export function createWorkerProcessor(deps: ProcessorDeps) {
               diarization_error?: string
             } = { text: texts.join(" ") }
 
-            // #3 diarization runs as a SEPARATE pass after whisper is unloaded (VRAM freed),
-            // over the whole file (speaker labels must be consistent). Degrade gracefully.
+            // #3 diarization runs as a SEPARATE pass over the whole file (speaker labels must be
+            // consistent). It needs a clean GPU: speaches' DELETE /v1/models does NOT free CUDA
+            // VRAM (the allocator keeps it), so we RESTART speaches to reclaim memory before
+            // diarizing. Degrade gracefully — the transcript is already captured in memory.
             if (req.diarize) {
-              await whisper.unloadModel(backendModel)
               try {
+                await modelManager.restart("speaches")
                 const audioFilename = `audio${ext}`
                 const diarizationSegments = await whisper.diarizeFile(req.filePath, audioFilename)
                 result = {

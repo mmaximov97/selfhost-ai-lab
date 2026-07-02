@@ -65,4 +65,23 @@ describe("ModelManagerClient", () => {
 
     await expect(client.activate("llama")).rejects.toThrow("Model Manager unavailable");
   });
+
+  it("restart() POSTs the backend to /restart and resolves on 200", async () => {
+    server = await makeServer((url, method, body) => {
+      expect(url).toBe("/restart");
+      expect(method).toBe("POST");
+      expect(JSON.parse(body)).toEqual({ backend: "speaches" });
+      return { status: 200, body: "{}" };
+    });
+    client = new ModelManagerClient(serverUrl(server));
+
+    await expect(client.restart("speaches")).resolves.toBeUndefined();
+  });
+
+  it("restart() surfaces the error body on non-2xx", async () => {
+    server = await makeServer(() => ({ status: 408, body: '{"error":"backend did not become ready after restart"}' }));
+    client = new ModelManagerClient(serverUrl(server));
+
+    await expect(client.restart("speaches")).rejects.toThrow("backend did not become ready after restart");
+  });
 });

@@ -30,6 +30,8 @@ const mockEnsureModel = vi.fn()
 const mockTranscribeFile = vi.fn()
 const mockUnloadModel = vi.fn()
 const mockDiarizeFile = vi.fn()
+// modelManager.restart — used by the diarize path to reclaim VRAM before diarizing
+const mockRestart = vi.fn()
 vi.mock("../src/clients/whisper-client.js", () => ({
   WhisperClient: vi.fn().mockImplementation(() => ({
     ensureModel: mockEnsureModel,
@@ -211,7 +213,7 @@ describe("worker processor: audio.transcription", () => {
   function makeProcessor(repos: ReturnType<typeof makeRepos>) {
     return createWorkerProcessor({
       repos,
-      modelManager: { activate: vi.fn().mockResolvedValue(undefined), status: vi.fn() } as any,
+      modelManager: { activate: vi.fn().mockResolvedValue(undefined), status: vi.fn(), restart: mockRestart } as any,
       llamaBaseUrl: "http://llama:8081",
       whisperBaseUrl: "http://speaches:8000",
       xttsBaseUrl: "http://xtts:8082",
@@ -276,7 +278,7 @@ describe("worker processor: audio.transcription", () => {
     expect(repos.jobs.find(job.id)?.status).toBe("succeeded")
   })
 
-  it("unloads whisper before diarizing and merges speakers", async () => {
+  it("restarts speaches before diarizing and merges speakers", async () => {
     const repos = makeRepos()
     const project = repos.projects.create("test")
     const job = repos.jobs.create(project.id, "audio.transcription", {
@@ -289,7 +291,7 @@ describe("worker processor: audio.transcription", () => {
       callOrder.push("transcribe")
       return { text: "hi", segments: [{ start: 0, end: 4, text: "hi" }] }
     })
-    mockUnloadModel.mockImplementation(async () => { callOrder.push("unload") })
+    mockRestart.mockImplementation(async () => { callOrder.push("restart") })
     mockDiarizeFile.mockImplementation(async () => {
       callOrder.push("diarize")
       return [{ start: 0, end: 4, speaker: "SPEAKER_00" }]
@@ -297,7 +299,8 @@ describe("worker processor: audio.transcription", () => {
 
     await makeProcessor(repos)({ data: { jobId: job.id, type: "audio.transcription" }, id: "q4" } as any)
 
-    expect(callOrder).toEqual(["transcribe", "unload", "diarize"])
+    expect(callOrder).toEqual(["transcribe", "restart", "diarize"])
+    expect(mockRestart).toHaveBeenCalledWith("speaches")
     const result = repos.jobs.find(job.id)?.result as { segments: { speaker: string | null }[] }
     expect(result.segments[0].speaker).toBe("SPEAKER_00")
   })
@@ -311,7 +314,7 @@ describe("worker processor: audio.transcription", () => {
     mockProbeAudio.mockResolvedValue({ durationSec: 90, silencePoints: [] })
     mockExtractChunk.mockResolvedValue(undefined)
     mockTranscribeFile.mockResolvedValue({ text: "hi", segments: [{ start: 0, end: 4, text: "hi" }] })
-    mockUnloadModel.mockResolvedValue(undefined)
+    mockRestart.mockResolvedValue(undefined)
     mockDiarizeFile.mockRejectedValue(new Error("CUDA out of memory"))
 
     await makeProcessor(repos)({ data: { jobId: job.id, type: "audio.transcription" }, id: "q5" } as any)
@@ -322,6 +325,28 @@ describe("worker processor: audio.transcription", () => {
     expect(result.text).toBe("hi")
     expect(result.diarization_skipped).toBe(true)
     expect(result.diarization_error).toContain("out of memory")
+  })
+
+  it("degrades gracefully when the speaches restart fails (transcript still returned)", async () => {
+    const repos = makeRepos()
+    const project = repos.projects.create("test")
+    const job = repos.jobs.create(project.id, "audio.transcription", {
+      filePath: "/tmp/nope.m4a", filename: "a.m4a", diarize: true,
+    })
+    mockProbeAudio.mockResolvedValue({ durationSec: 90, silencePoints: [] })
+    mockExtractChunk.mockResolvedValue(undefined)
+    mockTranscribeFile.mockResolvedValue({ text: "hi", segments: [{ start: 0, end: 4, text: "hi" }] })
+    mockRestart.mockRejectedValue(new Error("Backend did not become ready after restart"))
+
+    await makeProcessor(repos)({ data: { jobId: job.id, type: "audio.transcription" }, id: "q5b" } as any)
+
+    const dbJob = repos.jobs.find(job.id)
+    expect(dbJob?.status).toBe("succeeded")
+    const result = dbJob?.result as { text: string; diarization_skipped?: boolean; diarization_error?: string }
+    expect(result.text).toBe("hi")
+    expect(result.diarization_skipped).toBe(true)
+    expect(result.diarization_error).toContain("did not become ready")
+    expect(mockDiarizeFile).not.toHaveBeenCalled()
   })
 
   it("offsets segment timestamps by chunk start across chunks (with diarization)", async () => {
@@ -336,7 +361,7 @@ describe("worker processor: audio.transcription", () => {
       .mockResolvedValueOnce({ text: "one", segments: [{ start: 1, end: 5, text: "one" }] })
       .mockResolvedValueOnce({ text: "two", segments: [{ start: 2, end: 6, text: "two" }] })
       .mockResolvedValueOnce({ text: "three", segments: [{ start: 3, end: 7, text: "three" }] })
-    mockUnloadModel.mockResolvedValue(undefined)
+    mockRestart.mockResolvedValue(undefined)
     mockDiarizeFile.mockResolvedValue([{ start: 0, end: 300, speaker: "SPEAKER_00" }])
 
     await makeProcessor(repos)({ data: { jobId: job.id, type: "audio.transcription" }, id: "q6" } as any)
