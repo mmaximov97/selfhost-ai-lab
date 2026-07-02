@@ -108,6 +108,10 @@ export class WhisperClient {
       encoder.encode(`--${boundary}\r\n${disposition}\r\nContent-Type: application/octet-stream\r\n\r\n`),
       webStream,
       encoder.encode(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\n${model}`),
+      // verbose_json makes speaches return per-segment timestamps. speaches' default ("json")
+      // returns text only, leaving `segments` empty — which silently breaks diarization merge
+      // (no transcript segments to attach speaker labels to) and any timecoded output.
+      encoder.encode(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\nverbose_json`),
       ...(language ? [encoder.encode(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\n${language}`)] : []),
       ...(vadFilter ? [encoder.encode(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="vad_filter"\r\n\r\ntrue`)] : []),
       encoder.encode(`\r\n--${boundary}--\r\n`),
