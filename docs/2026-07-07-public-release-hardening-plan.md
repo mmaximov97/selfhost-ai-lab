@@ -794,7 +794,7 @@ Replace `mmaximov97/ai-lab` with `mmaximov97/selfhost-ai-lab` in exactly these l
 In `docs/2026-07-01-stt-pipeline-rework-design.md:9`, replace:
 
 ```
-On the production server (10.0.0.3, GTX 1660, 6 GB VRAM) long-audio transcription
+On the reference deployment (GTX 1660, 6 GB VRAM) long-audio transcription
 ```
 
 with:
@@ -895,7 +895,7 @@ Expected: `"visibility": "PRIVATE"`, default branch `main`, first CI run trigger
 Not a code step — report to the user:
 
 1. Review the repo on GitHub, then flip Settings → General → Danger Zone → Change visibility → Public.
-2. Revoke the leaked keys on the server (`ailab_f1PeS2T5_…`, `ailab_5sX3uoQj_…`) before or immediately after going public.
+2. Complete any server-side credential rotation from your private runbook.
 
 ---
 

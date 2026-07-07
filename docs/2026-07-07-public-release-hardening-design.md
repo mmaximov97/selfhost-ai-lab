@@ -95,10 +95,10 @@ A status badge goes at the top of `README.md`.
 
 ## 3. Public repo preparation
 
+The repository is published from a curated branch pushed to a new remote.
 All work lands on the `public-release` branch of the current repo, which is
 then pushed as `main` to a **new** GitHub repository
-`mmaximov97/selfhost-ai-lab`. The old remote is never made public — its other
-branches contain leaked keys and personal infrastructure.
+`mmaximov97/selfhost-ai-lab`.
 
 Steps:
 
@@ -107,15 +107,12 @@ Steps:
    in `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/setup.md`.
    The product name stays "AI Lab"; the `ailab_` key prefix is unchanged.
 3. Scrub the remaining private detail: `docs/2026-07-01-stt-pipeline-rework-design.md`
-   mentions "production server (10.0.0.3, …)" — replace with generic wording.
+   mentions the production server's internal network address — replace with
+   generic wording.
 4. Add the Roadmap section to `README.md` (below).
 5. Create the GitHub repo **private** via `gh repo create`, push
    `public-release` as `main`. The owner reviews it on GitHub and flips it to
    public manually — the moment of publication stays a human decision.
-
-Operational reminder (server-side, outside this repo): revoke the two leaked
-keys `ailab_f1PeS2T5_…` and `ailab_5sX3uoQj_…` before or immediately after
-the repo goes public.
 
 ## 4. Roadmap section (README)
 
