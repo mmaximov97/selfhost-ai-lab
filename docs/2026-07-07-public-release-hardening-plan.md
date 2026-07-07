@@ -791,7 +791,8 @@ Replace `mmaximov97/ai-lab` with `mmaximov97/selfhost-ai-lab` in exactly these l
 
 - [ ] **Step 2: Scrub the private IP**
 
-In `docs/2026-07-01-stt-pipeline-rework-design.md:9`, replace:
+In `docs/2026-07-01-stt-pipeline-rework-design.md:9`, replace the sentence
+opening that names the production server's internal address with:
 
 ```
 On the reference deployment (GTX 1660, 6 GB VRAM) long-audio transcription
@@ -835,8 +836,8 @@ Planned work, roughly in order of leverage — contributions welcome:
 
 - [ ] **Step 5: Verify no stale references remain**
 
-Run: `grep -rn 'mmaximov97/ai-lab' --include='*.md' . | grep -v node_modules | grep -v docs/2026-07-07` and `grep -rn '10\.0\.0\.3' --include='*.md' . | grep -v node_modules | grep -v docs/2026-07-07`
-Expected: no output (the 2026-07-07 design/plan docs are allowed to mention the old name/IP as history).
+Run: `grep -rn 'mmaximov97/ai-lab' --include='*.md' . | grep -v node_modules | grep -v docs/2026-07-07` and the same search for the internal server address being scrubbed.
+Expected: no output.
 
 - [ ] **Step 6: Commit**
 
