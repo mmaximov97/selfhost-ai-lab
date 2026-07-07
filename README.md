@@ -1,5 +1,7 @@
 # AI Lab
 
+[![CI](https://github.com/mmaximov97/selfhost-ai-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/mmaximov97/selfhost-ai-lab/actions/workflows/ci.yml)
+
 **Self-hosted, OpenAI-compatible AI gateway.** Turn one machine into a local provider of LLM chat, speech-to-text, and text-to-speech compute. Your projects point at a single OpenAI-compatible base URL instead of calling external provider APIs.
 
 The gateway is written in TypeScript (Fastify) and runs as a Docker Compose appliance. It handles API keys, project isolation, model aliases, usage accounting, Prometheus metrics, and routing to local inference backends (llama.cpp, Speaches, XTTS, Fish Speech).
