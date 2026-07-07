@@ -1,6 +1,12 @@
-# AI Lab
+<p align="center">
+  <img src="docs/images/ai-lab-logo.png" alt="AI Lab logo" width="180">
+</p>
 
-[![CI](https://github.com/mmaximov97/selfhost-ai-lab/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mmaximov97/selfhost-ai-lab/actions/workflows/ci.yml)
+<h1 align="center">AI Lab</h1>
+
+<p align="center">
+  <a href="https://github.com/mmaximov97/selfhost-ai-lab/actions/workflows/ci.yml"><img src="https://github.com/mmaximov97/selfhost-ai-lab/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+</p>
 
 **Self-hosted, OpenAI-compatible AI gateway.** Turn one machine into a local provider of LLM chat, speech-to-text, and text-to-speech. Your projects point at a single OpenAI-compatible base URL instead of calling external provider APIs.
 
@@ -8,11 +14,7 @@ The gateway is written in TypeScript (Fastify) and runs as a Docker Compose appl
 
 > Built and tuned on a single 6 GB GPU (GTX 1660). It runs anywhere Docker + (optionally) an NVIDIA GPU is available, but several defaults are tuned for that card — see [Hardware & tuning](#hardware--tuning).
 
-Every gateway serves a built-in `/docs` site — a quickstart guide plus an interactive OpenAPI reference (Scalar, vendored — no external CDN):
-
-| Guide — `/docs` | Interactive API reference — `/docs/reference.html` |
-| :---: | :---: |
-| [![AI Lab docs guide](docs/images/docs-guide.png)](docs/images/docs-guide.png) | [![AI Lab interactive API reference](docs/images/api-reference.png)](docs/images/api-reference.png) |
+Every gateway serves a built-in `/docs` site — a quickstart guide plus an interactive OpenAPI reference at `/docs/reference.html` (Scalar, vendored — no external CDN).
 
 ## Features
 
@@ -190,9 +192,9 @@ Prometheus on `127.0.0.1:9090`, Grafana on `127.0.0.1:3000` (default login `admi
 [![AI Lab Overview Grafana dashboard](docs/images/grafana-overview.png)](docs/images/grafana-overview.png)
 
 <details>
-<summary>Regenerating the screenshots in this README</summary>
+<summary>Regenerating this dashboard screenshot</summary>
 
-Capture the dashboard shot and the `/docs` screenshots from your own deployment with the observability stack running:
+Capture the dashboard shot (and, optionally, `/docs` site screenshots) from your own deployment with the observability stack running:
 
 ```bash
 docker compose --profile observability up -d   # plus: docker compose up -d gateway
