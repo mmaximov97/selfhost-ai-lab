@@ -21,12 +21,16 @@ export class ApiError extends Error {
     public readonly statusCode: number,
     public readonly code: ErrorCode,
     public readonly type = "invalid_request_error",
+    public readonly headers?: Record<string, string>,
   ) {
     super(message);
   }
 }
 
 export function sendApiError(reply: FastifyReply, err: ApiError) {
+  if (err.headers) {
+    reply.headers(err.headers);
+  }
   return reply.status(err.statusCode).send({
     error: {
       message: err.message,
