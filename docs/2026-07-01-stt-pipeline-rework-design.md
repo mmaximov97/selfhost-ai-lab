@@ -6,7 +6,7 @@ Scope: `src/jobs/worker.ts` `audio.transcription` path + supporting modules
 
 ## Problem
 
-On the production server (10.0.0.3, GTX 1660, 6 GB VRAM) long-audio transcription
+On the reference deployment (GTX 1660, 6 GB VRAM) long-audio transcription
 fails. Diagnostics identified three coupled defects in the worker's
 `audio.transcription` path:
 

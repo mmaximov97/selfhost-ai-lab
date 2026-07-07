@@ -88,7 +88,7 @@ sudo systemctl restart docker
 ## 2. Clone the Repository
 
 ```bash
-git clone git@github.com:mmaximov97/ai-lab.git ~/ai-lab
+git clone git@github.com:mmaximov97/selfhost-ai-lab.git ~/ai-lab
 cd ~/ai-lab
 ```
 

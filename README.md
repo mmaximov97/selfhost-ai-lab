@@ -45,7 +45,7 @@ See [CLAUDE.md](CLAUDE.md) for a full source-tree map.
 Requires Docker Engine + the Compose plugin. For GPU backends you also need recent NVIDIA drivers and the NVIDIA Container Toolkit. Full host setup (drivers, model download, Apple Silicon notes) is in **[docs/setup.md](docs/setup.md)**.
 
 ```bash
-git clone https://github.com/mmaximov97/ai-lab.git
+git clone https://github.com/mmaximov97/selfhost-ai-lab.git
 cd ai-lab
 cp .env.example .env
 # REQUIRED: set a long random AI_LAB_ADMIN_BOOTSTRAP_KEY in .env
@@ -65,6 +65,11 @@ docker compose exec gateway node dist/admin/cli.js create-project my-app
 docker compose exec gateway node dist/admin/cli.js create-key my-app "local dev" --scopes chat,stt,tts
 # prints the plaintext key once — save it
 ```
+
+Keys are unlimited by default. To cap a key, pass `--rate-limit <requests-per-minute>`
+(enforced per key with a fixed one-minute window; over-limit requests get
+HTTP 429 with a `Retry-After` header). `concurrency_limit` is reserved and
+not enforced yet.
 
 Now bring up the model backends and start using it — see below.
 
@@ -212,6 +217,19 @@ npm run dev
 ```
 
 Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Roadmap
+
+Planned work, roughly in order of leverage — contributions welcome:
+
+- `/v1/embeddings` (llama.cpp supports it; unlocks RAG use cases)
+- Ollama as an alternative chat backend (no manual GGUF management)
+- Admin HTTP API + minimal web UI (manage projects/keys without SSH)
+- `GET /v1/usage` — per-project usage reporting from the existing `usage_events` table
+- Realtime/streaming STT over WebSocket
+- Enforce `concurrency_limit` (currently reserved on API keys)
+- `x-ratelimit-*` response headers on successful responses
+- API key expiry and rotation
 
 ## License
 

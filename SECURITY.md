@@ -4,7 +4,7 @@ AI Lab is designed to run on a host **you control**, reached over localhost, a t
 
 ## Reporting a vulnerability
 
-Please report security issues privately rather than opening a public issue. Open a [GitHub security advisory](https://github.com/mmaximov97/ai-lab/security/advisories/new) or email the maintainer. You'll get an acknowledgement as soon as possible.
+Please report security issues privately rather than opening a public issue. Open a [GitHub security advisory](https://github.com/mmaximov97/selfhost-ai-lab/security/advisories/new) or email the maintainer. You'll get an acknowledgement as soon as possible.
 
 ## Trust model & things to know before deploying
 
