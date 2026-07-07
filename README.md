@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/mmaximov97/selfhost-ai-lab/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mmaximov97/selfhost-ai-lab/actions/workflows/ci.yml)
 
-**Self-hosted, OpenAI-compatible AI gateway.** Turn one machine into a local provider of LLM chat, speech-to-text, and text-to-speech compute. Your projects point at a single OpenAI-compatible base URL instead of calling external provider APIs.
+**Self-hosted, OpenAI-compatible AI gateway.** Turn one machine into a local provider of LLM chat, speech-to-text, and text-to-speech. Your projects point at a single OpenAI-compatible base URL instead of calling external provider APIs.
 
 The gateway is written in TypeScript (Fastify) and runs as a Docker Compose appliance. It handles API keys, project isolation, model aliases, usage accounting, Prometheus metrics, and routing to local inference backends (llama.cpp, Speaches, XTTS, Fish Speech).
 
@@ -14,16 +14,20 @@ Every gateway serves a built-in `/docs` site — a quickstart guide plus an inte
 | :---: | :---: |
 | [![AI Lab docs guide](docs/images/docs-guide.png)](docs/images/docs-guide.png) | [![AI Lab interactive API reference](docs/images/api-reference.png)](docs/images/api-reference.png) |
 
-## What it provides
+## Features
 
-- OpenAI-compatible `POST /v1/chat/completions` (sync + streaming, async via jobs)
-- OpenAI-compatible `GET /v1/models`
-- OpenAI-compatible `POST /v1/audio/transcriptions` (sync ≤16 MB) and `POST /v1/audio/transcriptions/async` (≤2 GB, streamed to disk)
-- Optional speaker **diarization** on transcriptions (`diarize=true`)
-- OpenAI-compatible `POST /v1/audio/speech` (TTS)
-- **Voice cloning**: `POST/GET/DELETE /v1/voice-profiles` + async synthesis (XTTS / Fish Speech)
-- Async job API: `POST /v1/jobs`, `GET /v1/jobs/:id`, `GET /v1/jobs/:id/output`
-- API keys with scopes: `chat`, `stt`, `tts`, `voice_clone`, `admin`
+**OpenAI-compatible endpoints**
+
+- `POST /v1/chat/completions` — sync + streaming, async via jobs
+- `GET /v1/models`
+- `POST /v1/audio/transcriptions` — sync ≤ 16 MB, plus `/async` for files up to 2 GB (streamed to disk), optional speaker **diarization** (`diarize=true`)
+- `POST /v1/audio/speech` — text-to-speech
+
+**Beyond the OpenAI API**
+
+- **Voice cloning** — `POST/GET/DELETE /v1/voice-profiles` + async synthesis (XTTS / Fish Speech)
+- Async job API — `POST /v1/jobs`, `GET /v1/jobs/:id`, `GET /v1/jobs/:id/output`
+- API keys with scopes (`chat`, `stt`, `tts`, `voice_clone`, `admin`) and optional per-key rate limits
 - SQLite usage database, Prometheus `/metrics`, Grafana dashboard
 - A model-manager sidecar that swaps backends on a single GPU
 
@@ -44,6 +48,8 @@ See [CLAUDE.md](CLAUDE.md) for a full source-tree map.
 
 Requires Docker Engine + the Compose plugin. For GPU backends you also need recent NVIDIA drivers and the NVIDIA Container Toolkit. Full host setup (drivers, model download, Apple Silicon notes) is in **[docs/setup.md](docs/setup.md)**.
 
+**1. Clone and configure**
+
 ```bash
 git clone https://github.com/mmaximov97/selfhost-ai-lab.git ai-lab
 cd ai-lab
@@ -51,14 +57,14 @@ cp .env.example .env
 # REQUIRED: set a long random AI_LAB_ADMIN_BOOTSTRAP_KEY in .env
 ```
 
-Start the core gateway (no model backends yet):
+**2. Start the core gateway** (no model backends yet):
 
 ```bash
 docker compose up -d redis gateway worker
 curl -fsS http://localhost:8080/healthz   # {"ok":true}
 ```
 
-Create a project + API key:
+**3. Create a project and an API key:**
 
 ```bash
 docker compose exec gateway node dist/admin/cli.js create-project my-app
@@ -66,20 +72,9 @@ docker compose exec gateway node dist/admin/cli.js create-key my-app "local dev"
 # prints the plaintext key once — save it
 ```
 
-Keys are unlimited by default. To cap a key, pass `--rate-limit <requests-per-minute>`
-(enforced per key with a fixed one-minute window; over-limit requests get
-HTTP 429 with a `Retry-After` header). `concurrency_limit` is reserved and
-not enforced yet.
+> Keys are unlimited by default. To cap one, pass `--rate-limit <requests-per-minute>` — enforced per key with a fixed one-minute window; over-limit requests get HTTP 429 with a `Retry-After` header. (`concurrency_limit` is reserved and not enforced yet.)
 
-Now bring up the model backends and start using it — see below.
-
-## Running model backends
-
-The `models` Compose profile defines four backends: `llama` (chat), `speaches` (STT + TTS), `xtts` and `fish-speech` (voice cloning).
-
-> **Single-GPU note.** With `MODEL_MANAGER_PROFILE=constrained_gpu` (the default), these backends **do not all run at once** — the model-manager sidecar starts/stops them so the one GPU is used exclusively by whichever backend a request needs. On a host with plenty of VRAM (or Apple Silicon), set `MODEL_MANAGER_PROFILE=unified_memory` to run them concurrently.
-
-Put a GGUF model where llama.cpp can find it (default `./models/llm/active.gguf`, override with `LLAMA_MODELS_DIR`):
+**4. Add a chat model.** Put a GGUF model where llama.cpp can find it (default `./models/llm/active.gguf`, override with `LLAMA_MODELS_DIR`):
 
 ```bash
 mkdir -p models/llm
@@ -88,14 +83,27 @@ ln -sf your-model.gguf models/llm/active.gguf
 # or use the helper: scripts/model-switch.sh --list  /  scripts/model-switch.sh your-model
 ```
 
-Start the backends and map a public model alias to it:
+**5. Start the model backends and map a public alias:**
 
 ```bash
 docker compose --profile models up -d
 docker compose exec gateway node dist/admin/cli.js upsert-model-alias local/agent active.gguf --capabilities chat,tools,json_schema
 ```
 
-Clients use the stable alias (`local/agent`), never the raw filename. See [docs/setup.md §4](docs/setup.md) for model selection (`npm run model:fit`) and the GPU tuning flags.
+Clients use the stable alias (`local/agent`), never the raw filename. See [docs/setup.md §4](docs/setup.md) for model selection (`npm run model:fit`) and GPU tuning flags.
+
+**6. Make your first request:**
+
+```bash
+curl -fsS http://localhost:8080/v1/chat/completions \
+  -H "authorization: Bearer $YOUR_KEY" \
+  -H "content-type: application/json" \
+  -d '{ "model": "local/agent", "messages": [{ "role": "user", "content": "Hello!" }] }'
+```
+
+### Single-GPU note
+
+The `models` Compose profile defines four backends: `llama` (chat), `speaches` (STT + TTS), `xtts` and `fish-speech` (voice cloning). With `MODEL_MANAGER_PROFILE=constrained_gpu` (the default), they **do not all run at once** — the model-manager sidecar starts/stops them so the one GPU is used exclusively by whichever backend a request needs. On a host with plenty of VRAM (or Apple Silicon), set `MODEL_MANAGER_PROFILE=unified_memory` to run them concurrently.
 
 ## Use it from other projects
 
@@ -181,14 +189,19 @@ Prometheus on `127.0.0.1:9090`, Grafana on `127.0.0.1:3000` (default login `admi
 
 [![AI Lab Overview Grafana dashboard](docs/images/grafana-overview.png)](docs/images/grafana-overview.png)
 
-> Regenerate this dashboard shot (and the `/docs` screenshots) from your own deployment with the observability stack running:
->
-> ```bash
-> docker compose --profile observability up -d   # plus: docker compose up -d gateway
-> scripts/capture-screenshots.sh                  # writes docs/images/*.png
-> ```
->
-> It fetches Playwright + Chromium on demand (nothing added to `package.json`). Pass `grafana` or `docs` to capture just one; override `GRAFANA_USER`/`GRAFANA_PASS` if you changed the defaults.
+<details>
+<summary>Regenerating the screenshots in this README</summary>
+
+Capture the dashboard shot and the `/docs` screenshots from your own deployment with the observability stack running:
+
+```bash
+docker compose --profile observability up -d   # plus: docker compose up -d gateway
+scripts/capture-screenshots.sh                  # writes docs/images/*.png
+```
+
+It fetches Playwright + Chromium on demand (nothing added to `package.json`). Pass `grafana` or `docs` to capture just one; override `GRAFANA_USER`/`GRAFANA_PASS` if you changed the defaults.
+
+</details>
 
 ## Security
 
