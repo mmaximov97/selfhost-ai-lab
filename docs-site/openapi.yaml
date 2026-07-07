@@ -37,7 +37,28 @@ components:
           type: object
           properties:
             message: { type: string }
+            type: { type: string }
             code: { type: string }
+  responses:
+    RateLimited:
+      description: >
+        Per-key rate limit exceeded (fixed one-minute window). Retry after the
+        number of seconds given in the Retry-After header.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+            example:
+              error:
+                message: "Rate limit exceeded for this API key"
+                type: rate_limit_error
+                code: rate_limited
 paths:
   /v1/chat/completions:
     post:
@@ -78,6 +99,7 @@ paths:
         "200": { description: "Sync completion (JSON or text/event-stream) — llama backend active" }
         "202": { description: "Async job (slow-path: llama not active or queue busy) — poll /v1/jobs/{id}", content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "401": { description: Unauthorized, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "503": { description: Backend unavailable }
   /v1/audio/transcriptions:
     post:
@@ -114,6 +136,7 @@ paths:
                         end: { type: number }
                         text: { type: string }
                         speaker: { type: string, nullable: true, example: "SPEAKER_00" }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "503": { description: STT backend not active }
   /v1/audio/transcriptions/async:
     post:
@@ -133,6 +156,7 @@ paths:
                 diarize: { type: boolean, default: false, description: "Annotate segments with speaker labels (worker activates speaches and runs both transcription and diarization)." }
       responses:
         "202": { description: Job, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/audio/speech:
     post:
       summary: "Text-to-speech (scope: tts)"
@@ -165,12 +189,14 @@ paths:
         "202": { description: Job (XTTS path), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "403": { description: vpc_ voice without voice_clone scope or cross-project }
         "404": { description: vpc_ profile not found }
+        "429": { $ref: "#/components/responses/RateLimited" }
         "503": { description: "Piper path: speaches backend not active — activate it or use model=local/xtts" }
   /v1/models:
     get:
       summary: List model aliases
       responses:
         "200": { description: "{ object: list, data: [...] }" }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/jobs:
     post:
       summary: Create an async job
@@ -187,6 +213,7 @@ paths:
                 request: { type: object }
       responses:
         "202": { description: Job, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/jobs/{id}:
     get:
       summary: Get job status
@@ -195,6 +222,7 @@ paths:
       responses:
         "200": { description: Job, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "404": { description: Not found }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/jobs/{id}/output:
     get:
       summary: Download a job's audio output
@@ -205,6 +233,7 @@ paths:
         "200": { description: Audio file (audio/wav) }
         "409": { description: Job not succeeded yet }
         "422": { description: Job type has no file output }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/voice-profiles:
     post:
       summary: "Create a cloned voice profile (scope: voice_clone)"
@@ -221,10 +250,12 @@ paths:
                 file: { type: string, format: binary }
       responses:
         "201": { description: "Created profile with id vpc_..." }
+        "429": { $ref: "#/components/responses/RateLimited" }
     get:
       summary: "List your project's voice profiles (scope: voice_clone)"
       responses:
         "200": { description: "{ object: list, data: [...] }" }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/voice-profiles/{id}:
     delete:
       summary: "Delete a voice profile (scope: voice_clone)"
@@ -234,3 +265,4 @@ paths:
         "204": { description: Deleted }
         "403": { description: Another project's profile }
         "404": { description: Not found }
+        "429": { $ref: "#/components/responses/RateLimited" }
