@@ -45,7 +45,7 @@ See [CLAUDE.md](CLAUDE.md) for a full source-tree map.
 Requires Docker Engine + the Compose plugin. For GPU backends you also need recent NVIDIA drivers and the NVIDIA Container Toolkit. Full host setup (drivers, model download, Apple Silicon notes) is in **[docs/setup.md](docs/setup.md)**.
 
 ```bash
-git clone https://github.com/mmaximov97/selfhost-ai-lab.git
+git clone https://github.com/mmaximov97/selfhost-ai-lab.git ai-lab
 cd ai-lab
 cp .env.example .env
 # REQUIRED: set a long random AI_LAB_ADMIN_BOOTSTRAP_KEY in .env

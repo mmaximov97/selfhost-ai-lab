@@ -5,7 +5,7 @@ Thanks for your interest! AI Lab is a self-hosted OpenAI-compatible gateway. Con
 ## Getting started
 
 ```bash
-git clone https://github.com/mmaximov97/selfhost-ai-lab.git
+git clone https://github.com/mmaximov97/selfhost-ai-lab.git ai-lab
 cd ai-lab
 npm install
 cp .env.example .env   # set AI_LAB_ADMIN_BOOTSTRAP_KEY
