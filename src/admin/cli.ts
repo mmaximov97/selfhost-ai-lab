@@ -35,6 +35,14 @@ function parseCapabilities(input: string): string[] {
   return [...new Set(capabilities)];
 }
 
+function parseRateLimit(input: string): number {
+  const value = Number.parseInt(input, 10);
+  if (!Number.isInteger(value) || value < 0 || String(value) !== input.trim()) {
+    throw new Error(`Invalid --rate-limit: ${input} (expected an integer >= 0)`);
+  }
+  return value;
+}
+
 function getOrCreateProject(
   repos: Repositories,
   name: string,
@@ -66,28 +74,37 @@ export function createAdminProgram(options: AdminProgramOptions): Command {
     .argument("<project>", "project name")
     .argument("<name>", "API key name")
     .option("--scopes <comma-list>", "comma-separated scopes", "chat,stt,tts")
+    .option("--rate-limit <n>", "max requests per minute, 0 = unlimited", "0")
     .description("Create an API key for a project")
-    .action(async (projectName: string, name: string, commandOptions: { scopes: string }) => {
-      const scopes = parseScopes(commandOptions.scopes);
-      const output = await options.withRepositories((repos) => {
-        const project = getOrCreateProject(repos, projectName);
-        const apiKey = createApiKey(name, scopes);
-        const record = repos.apiKeys.create({
-          projectId: project.id,
-          ...apiKey.record,
-        });
+    .action(
+      async (
+        projectName: string,
+        name: string,
+        commandOptions: { scopes: string; rateLimit: string },
+      ) => {
+        const scopes = parseScopes(commandOptions.scopes);
+        const rateLimitPerMinute = parseRateLimit(commandOptions.rateLimit);
+        const output = await options.withRepositories((repos) => {
+          const project = getOrCreateProject(repos, projectName);
+          const apiKey = createApiKey(name, scopes, { rateLimitPerMinute });
+          const record = repos.apiKeys.create({
+            projectId: project.id,
+            ...apiKey.record,
+          });
 
-        return {
-          apiKey: apiKey.plaintext,
-          record: {
-            id: record.id,
-            prefix: record.prefix,
-            scopes: record.scopes,
-          },
-        };
-      });
-      options.writeJson(output);
-    });
+          return {
+            apiKey: apiKey.plaintext,
+            record: {
+              id: record.id,
+              prefix: record.prefix,
+              scopes: record.scopes,
+              rateLimitPerMinute: record.rateLimitPerMinute,
+            },
+          };
+        });
+        options.writeJson(output);
+      },
+    );
 
   program
     .command("upsert-model-alias")

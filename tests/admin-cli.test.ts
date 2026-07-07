@@ -168,4 +168,33 @@ describe("admin CLI", () => {
       capabilities: ["stt"],
     });
   });
+
+  it("creates keys with an explicit rate limit", async () => {
+    db = createDatabase(":memory:");
+    const repos = createRepositories(db);
+    const outputs: unknown[] = [];
+
+    await runAdminCommand(repos, outputs, [
+      "create-key", "cli-project", "limited key", "--rate-limit", "120",
+    ]);
+
+    expect(outputs[0]).toMatchObject({ record: { rateLimitPerMinute: 120 } });
+    const output = outputs[0] as { record: { prefix: string } };
+    expect(repos.apiKeys.findByPrefix(output.record.prefix)?.rateLimitPerMinute).toBe(120);
+  });
+
+  it("defaults keys to unlimited and rejects negative limits", async () => {
+    db = createDatabase(":memory:");
+    const repos = createRepositories(db);
+    const outputs: unknown[] = [];
+
+    await runAdminCommand(repos, outputs, ["create-key", "cli-project", "default key"]);
+    expect(outputs[0]).toMatchObject({ record: { rateLimitPerMinute: 0 } });
+
+    await expect(
+      runAdminCommand(repos, outputs, [
+        "create-key", "cli-project", "bad key", "--rate-limit", "-5",
+      ]),
+    ).rejects.toThrow("Invalid --rate-limit");
+  });
 });
