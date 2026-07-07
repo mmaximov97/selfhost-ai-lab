@@ -59,7 +59,7 @@ export function createApiKey(name: string, scopes: Scope[], limits: ApiKeyLimits
       prefix: apiKeyPrefix(plaintext),
       keyHash: hashApiKey(plaintext),
       scopes,
-      rateLimitPerMinute: limits.rateLimitPerMinute ?? 60,
+      rateLimitPerMinute: limits.rateLimitPerMinute ?? 0,
       concurrencyLimit: limits.concurrencyLimit ?? 2,
     },
   };

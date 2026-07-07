@@ -44,4 +44,14 @@ function applyMigrations(db: SqliteDatabase): void {
       // column already exists — ignore
     }
   }
+
+  // One-time data migrations, gated by PRAGMA user_version (must not re-run:
+  // they would overwrite values the operator set afterwards).
+  const userVersion = db.pragma("user_version", { simple: true }) as number;
+  if (userVersion < 1) {
+    // rate_limit_per_minute defaulted to 60 but was never enforced. Enforcement
+    // treats 0 as unlimited — reset the default nobody chose.
+    db.prepare("UPDATE api_keys SET rate_limit_per_minute = 0").run();
+    db.pragma("user_version = 1");
+  }
 }
