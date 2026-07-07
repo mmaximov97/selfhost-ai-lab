@@ -38,6 +38,8 @@ docker compose run --rm --no-deps --entrypoint node gateway dist/admin/cli.js cr
 docker compose run --rm --no-deps --entrypoint node gateway dist/admin/cli.js create-key --scopes chat,stt,tts my-project "production client"
 ```
 
+Add `--rate-limit <n>` to cap the key to `n` requests per minute (`0` = unlimited, the default).
+
 The `create-key` command prints the plaintext key once. Store it in the client project's secret manager or `.env`.
 
 ## Resource Management

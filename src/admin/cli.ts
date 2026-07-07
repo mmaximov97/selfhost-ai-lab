@@ -38,7 +38,7 @@ function parseCapabilities(input: string): string[] {
 function parseRateLimit(input: string): number {
   const value = Number.parseInt(input, 10);
   if (!Number.isInteger(value) || value < 0 || String(value) !== input.trim()) {
-    throw new Error(`Invalid --rate-limit: ${input} (expected an integer >= 0)`);
+    throw new Error(`Invalid --rate-limit: ${input} (expected a plain non-negative integer)`);
   }
   return value;
 }

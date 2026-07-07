@@ -1,6 +1,6 @@
 # AI Lab
 
-[![CI](https://github.com/mmaximov97/selfhost-ai-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/mmaximov97/selfhost-ai-lab/actions/workflows/ci.yml)
+[![CI](https://github.com/mmaximov97/selfhost-ai-lab/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mmaximov97/selfhost-ai-lab/actions/workflows/ci.yml)
 
 **Self-hosted, OpenAI-compatible AI gateway.** Turn one machine into a local provider of LLM chat, speech-to-text, and text-to-speech compute. Your projects point at a single OpenAI-compatible base URL instead of calling external provider APIs.
 
