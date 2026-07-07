@@ -3,6 +3,7 @@ import fp from "fastify-plugin";
 import { ApiError } from "../errors.js";
 import type { ApiKeyRecord, Scope } from "../db/repositories.js";
 import { apiKeyPrefix, verifyApiKey } from "./api-keys.js";
+import { createRateLimiter } from "./rate-limiter.js";
 
 const publicPaths = new Set(["/healthz", "/readyz", "/metrics"]);
 
@@ -44,6 +45,8 @@ export function requireScope(request: FastifyRequest, scope: Scope): ApiKeyRecor
 }
 
 const authPluginImpl: FastifyPluginAsync = async (app) => {
+  const rateLimiter = createRateLimiter();
+
   app.addHook("onRequest", async (request) => {
     if (isPublicPath(requestPath(request.url))) {
       return;
@@ -58,6 +61,17 @@ const authPluginImpl: FastifyPluginAsync = async (app) => {
     const record = app.repos.apiKeys.findByPrefix(prefix);
     if (!record || record.revokedAt || !verifyApiKey(plaintext, record.keyHash)) {
       throw unauthorized();
+    }
+
+    const verdict = rateLimiter.check(record.id, record.rateLimitPerMinute);
+    if (!verdict.allowed) {
+      throw new ApiError(
+        "Rate limit exceeded for this API key",
+        429,
+        "rate_limited",
+        "rate_limit_error",
+        { "retry-after": String(verdict.retryAfterSeconds) },
+      );
     }
 
     app.repos.apiKeys.touch(record.id);
