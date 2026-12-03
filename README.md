@@ -10,7 +10,7 @@
 
 **Self-hosted, OpenAI-compatible AI gateway.** Turn one machine into a local provider of LLM chat, speech-to-text, and text-to-speech. Your projects point at a single OpenAI-compatible base URL instead of calling external provider APIs.
 
-The gateway is written in TypeScript (Fastify) and runs as a Docker Compose appliance. It handles API keys, project isolation, model aliases, usage accounting, Prometheus metrics, and routing to local inference backends (llama.cpp, Speaches, XTTS, Fish Speech).
+The gateway is written in TypeScript (Fastify) and runs as a Docker Compose appliance. It handles API keys, project isolation, model aliases, usage accounting, Prometheus metrics, and routing to local inference backends (llama.cpp, Speaches, Qwen3-TTS, Fish Speech).
 
 > Built and tuned on a single 6 GB GPU (GTX 1660). It runs anywhere Docker + (optionally) an NVIDIA GPU is available, but several defaults are tuned for that card — see [Hardware & tuning](#hardware--tuning).
 
@@ -27,7 +27,7 @@ Every gateway serves a built-in `/docs` site — a quickstart guide plus an inte
 
 **Beyond the OpenAI API**
 
-- **Voice cloning** — `POST/GET/DELETE /v1/voice-profiles` + async synthesis (XTTS / Fish Speech)
+- **Voice cloning** — `POST/GET/DELETE /v1/voice-profiles` + async synthesis (Qwen3-TTS / Fish Speech)
 - Async job API — `POST /v1/jobs`, `GET /v1/jobs/:id`, `GET /v1/jobs/:id/output`
 - API keys with scopes (`chat`, `stt`, `tts`, `voice_clone`, `admin`) and optional per-key rate limits
 - SQLite usage database, Prometheus `/metrics`, Grafana dashboard
@@ -38,7 +38,7 @@ Every gateway serves a built-in `/docs` site — a quickstart guide plus an inte
 ```
 client ──HTTPS──> gateway (Fastify) ──> llama.cpp        (chat)
                      │                  Speaches          (STT + TTS)
-                     │                  XTTS / Fish Speech (voice clone)
+                     │                  Qwen3-TTS / Fish Speech (voice clone)
                      ├─ SQLite (keys, projects, usage)
                      ├─ Redis + BullMQ worker (async jobs)
                      └─ model-manager (GPU swap between backends)
@@ -105,7 +105,7 @@ curl -fsS http://localhost:8080/v1/chat/completions \
 
 ### Single-GPU note
 
-The `models` Compose profile defines four backends: `llama` (chat), `speaches` (STT + TTS), `xtts` and `fish-speech` (voice cloning). With `MODEL_MANAGER_PROFILE=constrained_gpu` (the default), they **do not all run at once** — the model-manager sidecar starts/stops them so the one GPU is used exclusively by whichever backend a request needs. On a host with plenty of VRAM (or Apple Silicon), set `MODEL_MANAGER_PROFILE=unified_memory` to run them concurrently.
+The `models` Compose profile defines the backends: `llama` (chat), `speaches` (STT + TTS), `qwen-tts` and `fish-speech` (voice cloning), plus `s1mini` (CPU, cleanup step of `/v1/dictate`). With `MODEL_MANAGER_PROFILE=constrained_gpu` (the default), they **do not all run at once** — the model-manager sidecar starts/stops them so the one GPU is used exclusively by whichever backend a request needs. On a host with plenty of VRAM (or Apple Silicon), set `MODEL_MANAGER_PROFILE=unified_memory` to run them concurrently.
 
 ## Use it from other projects
 
@@ -146,7 +146,7 @@ More: [Usage guide](docs/usage.md) · [OpenAI-compatible clients](docs/integrati
 
 ## Voice cloning
 
-Requires a reference-audio TTS backend (XTTS or Fish Speech) and `VOICE_CLONE_ENABLED=true` in `.env`. Upload 3–30 s of clean reference audio, then synthesize via an async job:
+Requires a reference-audio TTS backend (Qwen3-TTS or Fish Speech) and `VOICE_CLONE_ENABLED=true` in `.env`. Upload 3–30 s of clean reference audio, then synthesize via an async job:
 
 ```bash
 curl -fsS "$OPENAI_BASE_URL/voice-profiles" \

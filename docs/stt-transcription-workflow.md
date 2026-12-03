@@ -9,7 +9,7 @@
 2. Creates a job in the database
 3. Returns a job ID immediately (HTTP 202)
 4. The worker picks it up, triggers model-manager to activate speaches, and processes it
-5. Poll `GET /v1/jobs/{id}` for `status: completed` and the transcript in `result.text`
+5. Poll `GET /v1/jobs/{id}` for `status: succeeded` and the transcript in `result.text` (status moves `queued → running → succeeded | failed`)
 
 ## Audio Preparation
 

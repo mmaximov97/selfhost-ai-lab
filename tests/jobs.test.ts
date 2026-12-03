@@ -80,7 +80,7 @@ describe("jobs API", () => {
     });
     const project = app.repos.projects.create("queued");
     const key = createApiKey("jobs key", ["chat"]);
-    app.repos.apiKeys.create({ projectId: project.id, ...key.record });
+    const storedKey = app.repos.apiKeys.create({ projectId: project.id, ...key.record });
 
     const createRes = await app.inject({
       method: "POST",
@@ -93,7 +93,9 @@ describe("jobs API", () => {
     expect(createRes.statusCode).toBe(202);
     expect(queue.add).toHaveBeenCalledWith(
       "chat.completion",
-      { jobId, type: "chat.completion" },
+      // The key travels with the message: the worker needs it to attribute the
+      // usage row it writes when the job finishes, and `jobs` has no column for it.
+      { jobId, type: "chat.completion", apiKeyId: storedKey.id },
       { jobId, removeOnComplete: 100, removeOnFail: 100, attempts: 3, backoff: { type: "exponential", delay: 5000 } },
     );
   });
@@ -191,6 +193,266 @@ describe("jobs API", () => {
     expect(res.json()).toMatchObject({ id: job.id, status: "queued" });
   });
 
+  it("cancels a queued job and takes it out of the queue", async () => {
+    const remove = vi.fn(async () => undefined);
+    const queue = {
+      add: vi.fn(async () => undefined),
+      getWaitingCount: vi.fn(async () => 0),
+      getJob: vi.fn(async () => ({ remove })),
+    };
+    app = await makeTestApp({ jobQueue: queue });
+    const project = app.repos.projects.create("cancel");
+    const key = createApiKey("cancel key", ["chat"]);
+    app.repos.apiKeys.create({ projectId: project.id, ...key.record });
+    const job = app.repos.jobs.create(project.id, "chat.completion", { model: "local/agent" });
+
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/v1/jobs/${job.id}`,
+      headers: { authorization: `Bearer ${key.plaintext}` },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(remove).toHaveBeenCalled();
+    expect(app.repos.jobs.find(job.id)?.status).toBe("cancelled");
+  });
+
+  // A running job cannot be pulled out of BullMQ — the worker is mid-await in
+  // another container. All the route can do is publish and mark.
+  it("publishes a cancellation for a running job and answers 202", async () => {
+    const publish = vi.fn(async () => undefined);
+    app = await makeTestApp({ cancelPublisher: { publish } });
+    const project = app.repos.projects.create("cancel");
+    const key = createApiKey("cancel key", ["chat"]);
+    app.repos.apiKeys.create({ projectId: project.id, ...key.record });
+    const job = app.repos.jobs.create(project.id, "audio.transcription", { filePath: "/tmp/a.wav" });
+    app.repos.jobs.markRunning(job.id);
+
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/v1/jobs/${job.id}`,
+      headers: { authorization: `Bearer ${key.plaintext}` },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(publish).toHaveBeenCalledWith(job.id);
+    expect(app.repos.jobs.find(job.id)?.status).toBe("cancelled");
+  });
+
+  // Redis being down must not turn an already-committed cancellation into a
+  // 500: the row is authoritative, the publish is best effort on top of it.
+  it("still answers 202 and keeps the row cancelled when the publisher throws", async () => {
+    const publish = vi.fn(async () => {
+      throw new Error("redis unavailable");
+    });
+    app = await makeTestApp({ cancelPublisher: { publish } });
+    const project = app.repos.projects.create("cancel");
+    const key = createApiKey("cancel key", ["chat"]);
+    app.repos.apiKeys.create({ projectId: project.id, ...key.record });
+    const job = app.repos.jobs.create(project.id, "audio.transcription", { filePath: "/tmp/a.wav" });
+    app.repos.jobs.markRunning(job.id);
+
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/v1/jobs/${job.id}`,
+      headers: { authorization: `Bearer ${key.plaintext}` },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(publish).toHaveBeenCalledWith(job.id);
+    expect(app.repos.jobs.find(job.id)?.status).toBe("cancelled");
+  });
+
+  // C1: a "running" row does not guarantee an active worker attempt — it can
+  // also be a job sitting in BullMQ's delayed/wait set between backoff attempts
+  // (recordFailedAttempt leaves the row `running` there on purpose). The route
+  // must also try to remove it from the queue, not just publish, or that retry
+  // is never actually stopped at its source.
+  it("also attempts to remove a running job from the queue, not just publish", async () => {
+    const remove = vi.fn(async () => undefined);
+    const publish = vi.fn(async () => undefined);
+    const queue = {
+      add: vi.fn(async () => undefined),
+      getWaitingCount: vi.fn(async () => 0),
+      getJob: vi.fn(async () => ({ remove })),
+    };
+    app = await makeTestApp({ jobQueue: queue, cancelPublisher: { publish } });
+    const project = app.repos.projects.create("cancel");
+    const key = createApiKey("cancel key", ["chat"]);
+    app.repos.apiKeys.create({ projectId: project.id, ...key.record });
+    const job = app.repos.jobs.create(project.id, "audio.transcription", { filePath: "/tmp/a.wav" });
+    app.repos.jobs.markRunning(job.id);
+
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/v1/jobs/${job.id}`,
+      headers: { authorization: `Bearer ${key.plaintext}` },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(publish).toHaveBeenCalledWith(job.id);
+    expect(queue.getJob).toHaveBeenCalledWith(job.id);
+    expect(remove).toHaveBeenCalled();
+    expect(app.repos.jobs.find(job.id)?.status).toBe("cancelled");
+  });
+
+  // A genuinely active job's queue entry is locked by the worker processing it —
+  // BullMQ's remove() throws for that case. The route must swallow it exactly
+  // like a publish failure, not turn an already-committed cancellation into a 500.
+  it("still answers 202 when the running job's queue entry is locked by the worker", async () => {
+    const publish = vi.fn(async () => undefined);
+    const queue = {
+      add: vi.fn(async () => undefined),
+      getWaitingCount: vi.fn(async () => 0),
+      getJob: vi.fn(async () => ({
+        remove: vi.fn(async () => {
+          throw new Error("Job job_x could not be removed because it is locked by another worker");
+        }),
+      })),
+    };
+    app = await makeTestApp({ jobQueue: queue, cancelPublisher: { publish } });
+    const project = app.repos.projects.create("cancel");
+    const key = createApiKey("cancel key", ["chat"]);
+    app.repos.apiKeys.create({ projectId: project.id, ...key.record });
+    const job = app.repos.jobs.create(project.id, "audio.transcription", { filePath: "/tmp/a.wav" });
+    app.repos.jobs.markRunning(job.id);
+
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/v1/jobs/${job.id}`,
+      headers: { authorization: `Bearer ${key.plaintext}` },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(publish).toHaveBeenCalledWith(job.id);
+    expect(app.repos.jobs.find(job.id)?.status).toBe("cancelled");
+  });
+
+  it("answers 409 for a job that already finished", async () => {
+    app = await makeTestApp();
+    const project = app.repos.projects.create("cancel");
+    const key = createApiKey("cancel key", ["chat"]);
+    app.repos.apiKeys.create({ projectId: project.id, ...key.record });
+    const job = app.repos.jobs.create(project.id, "chat.completion", { model: "local/agent" });
+    app.repos.jobs.markSucceeded(job.id, { text: "done" });
+
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/v1/jobs/${job.id}`,
+      headers: { authorization: `Bearer ${key.plaintext}` },
+    });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error?.code).toBe("job_not_cancellable");
+  });
+
+  it("answers 404 for a job that does not exist", async () => {
+    app = await makeTestApp();
+    const project = app.repos.projects.create("cancel");
+    const key = createApiKey("cancel key", ["chat"]);
+    app.repos.apiKeys.create({ projectId: project.id, ...key.record });
+
+    const res = await app.inject({
+      method: "DELETE",
+      url: "/v1/jobs/job_missing",
+      headers: { authorization: `Bearer ${key.plaintext}` },
+    });
+
+    expect(res.statusCode).toBe(404);
+  });
+
+  // Same rule as GET: a key may not touch another project's job.
+  it("refuses to cancel another project's job", async () => {
+    app = await makeTestApp();
+    const mine = app.repos.projects.create("mine");
+    const theirs = app.repos.projects.create("theirs");
+    const key = createApiKey("mine key", ["chat"]);
+    app.repos.apiKeys.create({ projectId: mine.id, ...key.record });
+    const job = app.repos.jobs.create(theirs.id, "chat.completion", { model: "local/agent" });
+
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/v1/jobs/${job.id}`,
+      headers: { authorization: `Bearer ${key.plaintext}` },
+    });
+
+    expect(res.statusCode).toBe(403);
+    expect(app.repos.jobs.find(job.id)?.status).toBe("queued");
+  });
+
+  // Allow half of the same rule: an admin-scoped key satisfies every project's
+  // scope check (auth-plugin.ts), so it must be able to cancel a job it does not
+  // own, same as it can already GET one (see "allows admin keys to read jobs
+  // across projects" above).
+  it("allows an admin-scoped key to cancel another project's job", async () => {
+    app = await makeTestApp();
+    const ownerProject = app.repos.projects.create("admin-cancel-owner");
+    const adminProject = app.repos.projects.create("admin-cancel-project");
+    const adminKey = createApiKey("admin key", ["admin"]);
+    app.repos.apiKeys.create({ projectId: adminProject.id, ...adminKey.record });
+    const job = app.repos.jobs.create(ownerProject.id, "chat.completion", { model: "local/agent" });
+
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/v1/jobs/${job.id}`,
+      headers: { authorization: `Bearer ${adminKey.plaintext}` },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(app.repos.jobs.find(job.id)?.status).toBe("cancelled");
+  });
+
+  // The row is what the consumer polls. Losing the queue entry while the row
+  // still says "queued" would leave a job nobody will ever run and nobody can
+  // tell is dead.
+  it("still cancels the row when the queue no longer has the job", async () => {
+    const queue = {
+      add: vi.fn(async () => undefined),
+      getWaitingCount: vi.fn(async () => 0),
+      getJob: vi.fn(async () => undefined),
+    };
+    app = await makeTestApp({ jobQueue: queue });
+    const project = app.repos.projects.create("cancel");
+    const key = createApiKey("cancel key", ["chat"]);
+    app.repos.apiKeys.create({ projectId: project.id, ...key.record });
+    const job = app.repos.jobs.create(project.id, "chat.completion", { model: "local/agent" });
+
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/v1/jobs/${job.id}`,
+      headers: { authorization: `Bearer ${key.plaintext}` },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(app.repos.jobs.find(job.id)?.status).toBe("cancelled");
+  });
+
+  // Same tolerance as the publisher above: a queue that throws on getJob/remove
+  // must not turn an already-committed cancellation into a 500.
+  it("still answers 200 and keeps the row cancelled when the queue throws", async () => {
+    const queue = {
+      add: vi.fn(async () => undefined),
+      getWaitingCount: vi.fn(async () => 0),
+      getJob: vi.fn(async () => {
+        throw new Error("redis unavailable");
+      }),
+    };
+    app = await makeTestApp({ jobQueue: queue });
+    const project = app.repos.projects.create("cancel");
+    const key = createApiKey("cancel key", ["chat"]);
+    app.repos.apiKeys.create({ projectId: project.id, ...key.record });
+    const job = app.repos.jobs.create(project.id, "chat.completion", { model: "local/agent" });
+
+    const res = await app.inject({
+      method: "DELETE",
+      url: `/v1/jobs/${job.id}`,
+      headers: { authorization: `Bearer ${key.plaintext}` },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(app.repos.jobs.find(job.id)?.status).toBe("cancelled");
+  });
+
   it("rejects invalid job creation payloads with a client error", async () => {
     app = await makeTestApp();
     const project = app.repos.projects.create("invalid-job");
@@ -250,7 +512,7 @@ describe("jobs API", () => {
 
     const parsed = audioSpeechSchema.parse({ speaker_wav: "/p.wav", input: "Привет" });
     expect(parsed).toMatchObject({
-      provider: "xtts",
+      provider: "qwen",
       speaker_wav: "/p.wav",
       input: "Привет",
       language: "ru",

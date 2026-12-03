@@ -422,4 +422,75 @@ describe("chat completions fast-path / slow-path", () => {
     expect(res.statusCode).toBe(202);
     expect(res.json()).toMatchObject({ status: "queued" });
   });
+
+  // Streaming clients (opencode, OpenAI SDKs) can't read a 202 job envelope: they see
+  // "stream ended without finish_reason", retry, and every retry queues another job —
+  // which keeps the queue non-empty and the loop going. They must wait for llama instead.
+  async function streamingGateway(mm: Partial<Record<keyof ModelManagerClient, unknown>>) {
+    fake = await makeFakeLlamaServer();
+    const mockJobQueue = {
+      add: vi.fn().mockResolvedValue({}),
+      getWaitingCount: vi.fn().mockResolvedValue(3),
+    };
+    gateway = await buildApp({
+      logger: false,
+      config: loadConfig({
+        AI_LAB_ADMIN_BOOTSTRAP_KEY: "test-admin-key",
+        AI_LAB_DATABASE_PATH: ":memory:",
+        LLAMA_BASE_URL: fake.baseUrl,
+      }),
+      modelManager: mm as unknown as ModelManagerClient,
+      jobQueue: mockJobQueue as any,
+    });
+    const project = gateway.repos.projects.create("stream-test");
+    const key = createApiKey("stream key", ["chat"]);
+    gateway.repos.apiKeys.create({ projectId: project.id, ...key.record });
+    gateway.repos.modelAliases.upsert("local/agent", "fake.gguf", ["chat"]);
+    return { key, mockJobQueue };
+  }
+
+  it("streams under a llama lease instead of queueing when the queue is busy", async () => {
+    const mm = {
+      status: vi.fn().mockResolvedValue({ active_backends: [], switching: false }),
+      lease: vi.fn().mockResolvedValue({ leaseId: "lease_1", expiresAt: 0, restarted: false }),
+      renewLease: vi.fn().mockResolvedValue(undefined),
+      releaseLease: vi.fn().mockResolvedValue(undefined),
+    };
+    const { key, mockJobQueue } = await streamingGateway(mm);
+
+    const res = await gateway!.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { authorization: `Bearer ${key.plaintext}` },
+      payload: { model: "local/agent", stream: true, messages: [{ role: "user", content: "hi" }] },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toContain("[DONE]");
+    expect(mockJobQueue.add).not.toHaveBeenCalled();
+    expect(mm.lease).toHaveBeenCalledWith("llama", "chat", expect.any(Number));
+    await vi.waitFor(() => expect(mm.releaseLease).toHaveBeenCalledWith("lease_1"));
+  });
+
+  it("answers 503 with Retry-After when llama can't be leased for a stream", async () => {
+    const { ApiError } = await import("../src/errors.js");
+    const mm = {
+      status: vi.fn().mockResolvedValue({ active_backends: [], switching: false }),
+      lease: vi.fn().mockRejectedValue(new ApiError("busy", 503, "backend_unavailable")),
+      renewLease: vi.fn(),
+      releaseLease: vi.fn(),
+    };
+    const { key, mockJobQueue } = await streamingGateway(mm);
+
+    const res = await gateway!.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { authorization: `Bearer ${key.plaintext}` },
+      payload: { model: "local/agent", stream: true, messages: [{ role: "user", content: "hi" }] },
+    });
+
+    expect(res.statusCode).toBe(503);
+    expect(res.headers["retry-after"]).toBeDefined();
+    expect(mockJobQueue.add).not.toHaveBeenCalled();
+  });
 });

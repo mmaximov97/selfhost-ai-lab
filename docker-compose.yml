@@ -10,7 +10,7 @@ services:
       AI_LAB_HOST: 0.0.0.0
       AI_LAB_REDIS_URL: redis://redis:6379
       MODEL_MANAGER_URL: http://model-manager:8090
-      XTTS_BASE_URL: http://xtts:8020
+      QWEN_TTS_BASE_URL: http://qwen-tts:8100
       FISH_SPEECH_BASE_URL: http://fish-speech:8080
       AI_LAB_VOICE_PROFILES_DIR: /app/data/voice-profiles
     ports:
@@ -38,7 +38,7 @@ services:
     environment:
       AI_LAB_REDIS_URL: redis://redis:6379
       MODEL_MANAGER_URL: http://model-manager:8090
-      XTTS_BASE_URL: http://xtts:8020
+      QWEN_TTS_BASE_URL: http://qwen-tts:8100
       FISH_SPEECH_BASE_URL: http://fish-speech:8080
       AI_LAB_VOICE_PROFILES_DIR: /app/data/voice-profiles
     volumes:
@@ -74,25 +74,51 @@ services:
     environment:
       MODEL_MANAGER_PROFILE: ${MODEL_MANAGER_PROFILE:-constrained_gpu}
       LLAMA_CONTAINER: ${COMPOSE_PROJECT_NAME:-ai-lab}-llama-1
-      XTTS_CONTAINER: ${COMPOSE_PROJECT_NAME:-ai-lab}-xtts-1
       FISH_CONTAINER: ${COMPOSE_PROJECT_NAME:-ai-lab}-fish-speech-1
       SPEACHES_CONTAINER: ${COMPOSE_PROJECT_NAME:-ai-lab}-speaches-1
+      QWEN_CONTAINER: ${COMPOSE_PROJECT_NAME:-ai-lab}-qwen-tts-1
       LLAMA_NGL: ${LLAMA_NGL:-33}
       LLAMA_HEALTHZ_URL: http://llama:8080/health
-      XTTS_HEALTHZ_URL: http://xtts:8020/docs
       FISH_HEALTHZ_URL: http://fish-speech:8080/v1/health
       SPEACHES_HEALTHZ_URL: http://speaches:8000/health
+      QWEN_HEALTHZ_URL: http://qwen-tts:8100/healthz
+      # nvidia-smi for the VRAM budget — needs GPU visibility, but NOT CUDA.
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: utility
+      # Budget knobs. Per-workload VRAM costs are measured defaults in profiles.ts;
+      # override per host with <BACKEND>_<WORKLOAD>_PEAK_MB / _RETAINED_MB if needed.
+      GPU_HEADROOM_MB: ${GPU_HEADROOM_MB:-512}
+      LEASE_DEFAULT_TTL_MS: ${LEASE_DEFAULT_TTL_MS:-120000}
+      LEASE_WAIT_TIMEOUT_MS: ${LEASE_WAIT_TIMEOUT_MS:-30000}
+      LEASE_JOB_WAIT_TIMEOUT_MS: ${LEASE_JOB_WAIT_TIMEOUT_MS:-240000}
+      MODEL_MANAGER_DRIFT_POLL_MS: ${MODEL_MANAGER_DRIFT_POLL_MS:-500}
+      # Two-card split (set in .env, UUIDs from `nvidia-smi -L`): GPU_COMPUTE gets llama,
+      # qwen-tts and fish-speech, GPU_TRANSCRIBE gets speaches. Each card is budgeted on
+      # its own, so a transcription never evicts the LLM. Unset = one shared pool on the
+      # first card, the single-GPU behaviour. Must match the device_ids lines below.
+      LLAMA_GPU: ${GPU_COMPUTE:-}
+      QWEN_GPU: ${GPU_COMPUTE:-}
+      FISH_GPU: ${GPU_COMPUTE:-}
+      SPEACHES_GPU: ${GPU_TRANSCRIBE:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - ai-lab
     restart: unless-stopped
+    # nvidia-smi only (utility capability) — it reads VRAM, it never runs CUDA.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [utility]
 
-  xtts:
-    image: daswer123/xtts-api-server:latest
+  qwen-tts:
+    build: ./src/qwen-tts-server
     volumes:
       - ai-lab-data:/app/data
-      - xtts-models:/app/xtts_models
+      - qwen-tts-models:/models
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
     networks:
@@ -102,7 +128,8 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              # One GPU: leave GPU_COMPUTE unset. Two GPUs: set it to a UUID from `nvidia-smi -L`.
+              device_ids: ["${GPU_COMPUTE:-0}"]
               capabilities: [gpu]
     profiles:
       - models
@@ -113,6 +140,7 @@ services:
     # NOTE: the flags below are tuned for a 6 GB GTX 1660 running a MoE model split
     # across GPU+CPU (-ngl 99 --n-cpu-moe 99, q8_0 KV cache, 128k ctx). Adjust
     # --ctx-size, -ngl, and the cache types to fit YOUR GPU. See docs/setup.md §4.
+    # Vision: add "--mmproj", "/models/llm/<your-mmproj>.gguf" if your model ships a projector.
     command: ["-m", "/models/llm/active.gguf", "--host", "0.0.0.0", "--port", "8080", "--ctx-size", "131072", "-ngl", "99", "--n-cpu-moe", "99", "--jinja", "--parallel", "1", "--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--no-warmup"]
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
@@ -127,8 +155,35 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              # One GPU: leave GPU_COMPUTE unset. Two GPUs: set it to a UUID from `nvidia-smi -L`.
+              device_ids: ["${GPU_COMPUTE:-0}"]
               capabilities: [gpu]
+
+  # CPU-only small model behind the cleanup step of POST /v1/dictate. Not managed by
+  # model-manager, so it stays up once started. Put the GGUF in S1MINI_MODELS_DIR.
+  s1mini:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    command:
+      - "-m"
+      - "/models/s1mini/s1-mini-q4_k_m.gguf"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--ctx-size"
+      - "4096"
+      - "--jinja"
+      - "--reasoning"
+      - "off"
+      - "--temp"
+      - "0"
+    volumes:
+      - ${S1MINI_MODELS_DIR:-./models/s1mini}:/models/s1mini
+    networks:
+      - ai-lab
+    restart: unless-stopped
+    profiles:
+      - models
 
   fish-speech:
     image: fishaudio/fish-speech:latest
@@ -158,13 +213,16 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              # One GPU: leave GPU_COMPUTE unset. Two GPUs: set it to a UUID from `nvidia-smi -L`.
+              device_ids: ["${GPU_COMPUTE:-0}"]
               capabilities: [gpu]
     profiles:
       - models
 
   speaches:
-    image: ghcr.io/speaches-ai/speaches:0.9.0-rc.3-cuda
+    # Upstream 0.9.0-rc.3 plus local fixes (no-speech 500, misleading error log): speaches/patch.py.
+    build: ./speaches
+    image: ai-lab-speaches:0.9.0-rc.3-cuda-patched
     volumes:
       - speaches-cache:/home/ubuntu/.cache/huggingface
     environment:
@@ -188,7 +246,8 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              # One GPU: leave GPU_TRANSCRIBE unset. Two GPUs: set it to a UUID from `nvidia-smi -L`.
+              device_ids: ["${GPU_TRANSCRIBE:-0}"]
               capabilities: [gpu]
     profiles:
       - models
@@ -232,7 +291,7 @@ volumes:
   redis-data:
   prometheus-data:
   grafana-data:
-  xtts-models:
+  qwen-tts-models:
   fish-speech-models:
   fish-speech-refs:
   speaches-cache:

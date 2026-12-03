@@ -52,7 +52,6 @@ describe("config", () => {
       AI_LAB_ADMIN_BOOTSTRAP_KEY: "test-key-1234",
     });
     expect(config.modelManagerUrl).toBe("http://model-manager:8090");
-    expect(config.xttsBaseUrl).toBe("http://xtts:8082");
     expect(config.modelManagerProfile).toBe("constrained_gpu");
     expect(config.llamaNgl).toBe(33);
     expect(config.voiceProfilesDir).toBe("data/voice-profiles");

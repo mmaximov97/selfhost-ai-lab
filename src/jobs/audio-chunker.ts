@@ -26,9 +26,13 @@ export function planChunks(
   silencePoints: number[],
   opts: ChunkOptions = {},
 ): ChunkPlan[] {
-  const targetSec = opts.targetSec ?? 110;
-  const searchSec = opts.searchSec ?? 15;
-  const maxSec = opts.maxSec ?? 120;
+  // Kept short (vs. the GPU's ~120s activation-buffer ceiling) so that a chunk's VAD
+  // segments stay small enough for speaches' BatchedInferencePipeline (fixed batch_size,
+  // no config knob) to decode without spiking past the 6GB card's VRAM — see
+  // 2026-07-14 speaches CUDA OOM on a 108s Russian-speech chunk.
+  const targetSec = opts.targetSec ?? 60;
+  const searchSec = opts.searchSec ?? 10;
+  const maxSec = opts.maxSec ?? 70;
 
   if (durationSec <= targetSec) {
     return [{ index: 0, startSec: 0, endSec: durationSec }];

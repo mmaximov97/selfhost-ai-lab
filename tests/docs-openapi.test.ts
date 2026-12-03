@@ -29,4 +29,17 @@ describe("openapi.yaml", () => {
       expect(paths[p], `missing path ${p}`).toBeTruthy();
     }
   });
+
+  it("documents job cancellation", () => {
+    const paths = doc.paths as Record<string, any>
+    expect(paths["/v1/jobs/{id}"]?.delete, "DELETE /v1/jobs/{id} is undocumented").toBeTruthy()
+  });
+
+  // I3: DELETE /v1/jobs/:id is exactly what produces this status — a published
+  // contract missing it would leave a consumer (a desktop app in another
+  // repository) with no documented value to expect back from a cancelled job.
+  it("lists cancelled as a job status", () => {
+    const schemas = (doc.components as any)?.schemas as Record<string, any>
+    expect(schemas?.Job?.properties?.status?.enum).toContain("cancelled")
+  });
 });

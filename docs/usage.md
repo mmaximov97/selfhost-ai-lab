@@ -52,8 +52,9 @@ Backend mapping:
 | --- | --- |
 | `POST /v1/chat/completions` (async job) | `llama` |
 | `audio.transcription` job | `speaches` |
-| `voice.clone.speech` job (provider `xtts`) | `xtts` |
+| `audio.speech` job (model `local/qwen-tts`) | `qwen` |
 | `voice.clone.speech` job (provider `fish`) | `fish` |
+| `voice.clone.speech` job (provider `qwen`) | `qwen` |
 
 Check the current active backend:
 
@@ -92,6 +93,23 @@ curl -N "$OPENAI_BASE_URL/chat/completions" \
     "messages": [{"role": "user", "content": "Give one concise AI Lab usage tip."}],
     "max_tokens": 64
   }'
+```
+
+A non-streaming request answers `202` with a job when the LLM is not loaded or other jobs are
+waiting — poll it like any other job. A streaming request never gets a job back (streaming
+clients can't read one): it waits until the model manager has the LLM loaded, then streams. If the
+GPU can't be had, it gets `503` with `Retry-After`.
+
+## Dictation
+
+`POST /v1/dictate` (scope `stt`) — a short voice note in, cleaned-up text out. A fast Whisper model
+transcribes it, then the small CPU model in `s1mini` fixes punctuation and filler words. Needs
+`speaches` and `s1mini` running.
+
+```bash
+curl -fsS "$OPENAI_BASE_URL/dictate" \
+  -H "authorization: Bearer $OPENAI_API_KEY" \
+  -F file=@note.m4a | jq -r .text
 ```
 
 ## Speech To Text (STT)
@@ -177,6 +195,38 @@ print(urllib.request.urlopen(req).read().decode())
 "
 ```
 
+### Cloned voices via `/v1/audio/speech` (`local/qwen-tts`)
+
+Passing `model: "local/qwen-tts"` instead of a Piper model switches
+`/v1/audio/speech` from a synchronous response to the same async pattern used everywhere else in
+AI Lab: `202` → poll `GET /v1/jobs/{id}` → download `GET /v1/jobs/{id}/output`.
+
+```bash
+JOB=$(curl -fsS "$OPENAI_BASE_URL/audio/speech" \
+  -H "authorization: Bearer $OPENAI_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{
+    "model": "local/qwen-tts",
+    "voice": "vpc_REPLACE_WITH_PROFILE_ID",
+    "input": "Привет, это тест синтеза речи.",
+    "language": "ru"
+  }' | jq -r .id)
+
+curl -fsS "$OPENAI_BASE_URL/jobs/$JOB" -H "authorization: Bearer $OPENAI_API_KEY" | jq .
+
+curl -fsS "$OPENAI_BASE_URL/jobs/$JOB/output" \
+  -H "authorization: Bearer $OPENAI_API_KEY" \
+  -o /tmp/cloned.wav
+```
+
+`local/qwen-tts` has no built-in speakers — **`voice` must be a `vpc_` profile id** (scope
+`voice_clone`, profile owned by your project); anything else is rejected with `400`. The former
+`local/xtts` backend is retired and now answers `400` pointing at `local/qwen-tts`.
+
+`local/qwen-tts` supports ten languages via `language` (default `ru`): `zh`, `en`, `ja`, `ko`,
+`de`, `fr`, `ru`, `pt`, `es`, `it`. It also **ignores `speed`, `temperature`, and
+`repetition_penalty`** — they have no Qwen equivalent; passing them does nothing (the worker logs a warning).
+
 ## Voice Cloning
 
 Voice cloning synthesizes speech in a specific person's voice from a short reference audio.
@@ -210,12 +260,12 @@ JOB=$(curl -fsS -X POST "$OPENAI_BASE_URL/jobs" \
       "voice_id": "vpc_REPLACE_WITH_PROFILE_ID",
       "input": "Текст который нужно озвучить.",
       "language": "ru",
-      "provider": "xtts"
+      "provider": "qwen"
     }
   }' | jq -r .id)
 ```
 
-`provider` can be `xtts` (default) or `fish`.
+`provider` can be `qwen` (default) or `fish`.
 
 ### 3. Poll and download
 
@@ -229,7 +279,7 @@ curl -fsS "$OPENAI_BASE_URL/jobs/$JOB/output" \
   -o /tmp/cloned.wav
 ```
 
-Typical latency: ~10–15s for a short phrase (xtts with GPU). First request may take longer if the model needs to load.
+Typical latency: ~10–15s for a short phrase (Qwen3-TTS on GPU). First request may take longer if the model needs to load.
 
 ## Job Queue
 
@@ -242,6 +292,10 @@ curl -fsS "$OPENAI_BASE_URL/jobs/job_XXXX" -H "authorization: Bearer $OPENAI_API
 ```
 
 Status values: `queued` → `running` → `succeeded` | `failed`.
+
+Cancel a job with `DELETE /v1/jobs/{id}`: a queued job leaves the queue (`200`), a running one is
+asked to stop (`202`) and the row moves to `cancelled`. Only transcription actually frees the GPU
+early; other job types run to completion and their result is discarded.
 
 ## Starting Services
 
@@ -256,7 +310,7 @@ docker compose up -d
 Add model backends:
 
 ```bash
-docker compose --profile models up -d llama speaches xtts
+docker compose --profile models up -d llama speaches qwen-tts
 ```
 
 ## Provider Health Checks
@@ -276,7 +330,9 @@ Public `/v1` routes require API keys — `401 Unauthorized` without one.
 | `403 Forbidden` | Key valid but wrong scope |
 | `503` on chat | llama backend down or model loading |
 | `503` on STT/TTS | speaches backend down or model not loaded |
-| `503` on voice clone | xtts/fish backend down |
+| `503` on voice clone | qwen/fish backend down |
+| `400` on `local/qwen-tts` | `voice` is not a `vpc_` profile id |
+| Job `failed` for `local/qwen-tts` with an unsupported-language message | an unsupported `language` — the job is accepted (`202`) and fails asynchronously, naming the language, rather than being rejected up front |
 | Job `failed` with `no such column` | DB schema stale — restart gateway (auto-migrates) |
 
 If the WireGuard URL works but the public URL fails, check:

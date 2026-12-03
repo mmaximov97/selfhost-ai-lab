@@ -2,7 +2,7 @@ import fs from "node:fs"
 import { Readable } from "node:stream"
 import { Agent, fetch as undiciFetch, type Response as UndiciResponse } from "undici"
 import { ApiError } from "../errors.js";
-import type { DiarizationSegment, TranscriptSegment } from "../jobs/diarization.js";
+import type { DiarizationSegment, TranscriptSegment, TranscriptWord } from "../jobs/diarization.js";
 
 // We use undici's own fetch (not Node's global fetch) throughout this client: passing a dispatcher
 // built from the standalone `undici` package to Node's *built-in* undici fetch throws
@@ -96,6 +96,12 @@ export class WhisperClient {
     // around without speaking), spiralling into repeated phrases like "Вот. Вот. Вот." that can fill
     // 90%+ of a transcript. Default on.
     vadFilter: boolean = true,
+    /**
+     * Cancellation from the job registry. Combined with the absolute timeout
+     * rather than replacing it: a cancelled job must stop, and a hung backend
+     * must still stop on its own.
+     */
+    signal?: AbortSignal,
   ): Promise<{ text: string; segments: TranscriptSegment[] }> {
     // Stream file directly to speaches instead of loading into memory
     const boundary = `----FormBoundary${Date.now().toString(36)}`
@@ -112,6 +118,11 @@ export class WhisperClient {
       // returns text only, leaving `segments` empty — which silently breaks diarization merge
       // (no transcript segments to attach speaker labels to) and any timecoded output.
       encoder.encode(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\nverbose_json`),
+      // Word timestamps let diarization give each word its own speaker and cut a segment where the
+      // speaker changes; per segment, a second voice inside ~30 s went to whoever talked longest.
+      // Asking for "word" alone would drop segment timestamps, so both are listed.
+      encoder.encode(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="timestamp_granularities[]"\r\n\r\nword`),
+      encoder.encode(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="timestamp_granularities[]"\r\n\r\nsegment`),
       ...(language ? [encoder.encode(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\n${language}`)] : []),
       ...(vadFilter ? [encoder.encode(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="vad_filter"\r\n\r\ntrue`)] : []),
       encoder.encode(`\r\n--${boundary}--\r\n`),
@@ -142,7 +153,9 @@ export class WhisperClient {
         headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
         body,
         duplex: "half",
-        signal: AbortSignal.timeout(STT_REQUEST_TIMEOUT_MS),
+        signal: signal
+          ? AbortSignal.any([AbortSignal.timeout(STT_REQUEST_TIMEOUT_MS), signal])
+          : AbortSignal.timeout(STT_REQUEST_TIMEOUT_MS),
         dispatcher: sttDispatcher,
       } as unknown as UndiciRequestInit)
     } catch {
@@ -151,8 +164,38 @@ export class WhisperClient {
     return this.parseTranscriptionResponse(response)
   }
 
+  /**
+   * Is speaches still serving? Used to read a 5xx correctly — see parseTranscriptionResponse.
+   * Deliberately separate from isModelLoaded, which answers "false" for an unreachable backend
+   * too and so cannot distinguish the two cases.
+   */
+  private async isBackendAlive(): Promise<boolean> {
+    try {
+      const res = await undiciFetch(`${this.baseUrl}/v1/models`, { dispatcher: sttDispatcher })
+      await res.body?.cancel()
+      return res.ok
+    } catch {
+      return false
+    }
+  }
+
   private async parseTranscriptionResponse(response: UndiciResponse): Promise<{ text: string; segments: TranscriptSegment[] }> {
     if (!response.ok) {
+      // speaches 0.9.0-rc.3 answers 500 both when it has fallen over and when the audio simply
+      // holds no detectable speech (music-only or silent): faster-whisper raises
+      // RuntimeError("No clip timestamps found") and the router does not catch it. The body is a
+      // bare "Internal Server Error" with nothing to match on, and it happens with vad_filter
+      // either way — verified 2026-08-03 — so the only discriminator left is backend liveness.
+      // Getting this wrong is expensive: "backend_unavailable" is a 503, which makes BullMQ retry
+      // audio that can never succeed, and points whoever reads the error at the server instead of
+      // the file.
+      if (response.status >= 500 && (await this.isBackendAlive())) {
+        throw new ApiError(
+          "STT backend could not transcribe this audio — most likely it contains no detectable speech (music-only or silent recording). The backend itself is up.",
+          422,
+          "no_speech_detected",
+        );
+      }
       throw new ApiError(
         `STT backend returned HTTP ${response.status}`,
         response.status >= 500 ? 503 : 502,
@@ -160,9 +203,9 @@ export class WhisperClient {
       );
     }
 
-    let data: { text?: unknown; segments?: unknown[] };
+    let data: { text?: unknown; segments?: unknown[]; words?: unknown[] | null };
     try {
-      data = (await response.json()) as { text?: unknown; segments?: unknown[] };
+      data = (await response.json()) as { text?: unknown; segments?: unknown[]; words?: unknown[] | null };
     } catch {
       throw new ApiError("STT backend returned invalid JSON", 502, "backend_bad_response");
     }
@@ -177,6 +220,17 @@ export class WhisperClient {
           return { start: Number(seg.start), end: Number(seg.end), text: String(seg.text) };
         })
       : [];
+    if (Array.isArray(data.words) && data.words.length) attachWords(segments, data.words);
+
+    // The patched speaches image (speaches/patch.py) answers 200 with an empty transcription when
+    // VAD finds no speech, where stock 0.9.0-rc.3 answered 500. Report it the same way either way.
+    if (data.text.trim() === "" && segments.length === 0) {
+      throw new ApiError(
+        "STT backend found no speech in this audio (music-only or silent recording).",
+        422,
+        "no_speech_detected",
+      );
+    }
 
     return { text: data.text, segments };
   }
@@ -234,7 +288,16 @@ export class WhisperClient {
     return this.parseDiarizationResponse(response as unknown as UndiciResponse);
   }
 
-  async diarizeFile(filePath: string, filename: string): Promise<DiarizationSegment[]> {
+  async diarizeFile(
+    filePath: string,
+    filename: string,
+    /**
+     * Cancellation from the job registry. Combined with the absolute timeout
+     * rather than replacing it: a cancelled job must stop, and a hung backend
+     * must still stop on its own.
+     */
+    signal?: AbortSignal,
+  ): Promise<DiarizationSegment[]> {
     const boundary = `----FormBoundary${Date.now().toString(36)}`;
     const disposition = `Content-Disposition: form-data; name="file"; filename="${filename}"`;
     const fileStream = fs.createReadStream(filePath);
@@ -272,12 +335,31 @@ export class WhisperClient {
         headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
         body,
         duplex: "half",
-        signal: AbortSignal.timeout(STT_REQUEST_TIMEOUT_MS),
+        signal: signal
+          ? AbortSignal.any([AbortSignal.timeout(STT_REQUEST_TIMEOUT_MS), signal])
+          : AbortSignal.timeout(STT_REQUEST_TIMEOUT_MS),
         dispatcher: sttDispatcher,
       } as unknown as UndiciRequestInit);
     } catch {
       throw new ApiError("STT backend is unavailable", 503, "backend_unavailable");
     }
     return this.parseDiarizationResponse(response);
+  }
+}
+
+/**
+ * speaches returns verbose_json words as one flat top-level list (it flattens faster-whisper's
+ * per-segment words). Put each back into its segment: both lists are in time order, so a word
+ * belongs to the first segment whose end is past the word's midpoint (or the last segment).
+ */
+function attachWords(segments: TranscriptSegment[], rawWords: unknown[]): void {
+  if (!segments.length) return
+  let i = 0
+  for (const raw of rawWords) {
+    const w = raw as { start: number; end: number; word: string }
+    const word: TranscriptWord = { start: Number(w.start), end: Number(w.end), word: String(w.word) }
+    const mid = (word.start + word.end) / 2
+    while (i < segments.length - 1 && mid > segments[i].end) i++
+    ;(segments[i].words ??= []).push(word)
   }
 }

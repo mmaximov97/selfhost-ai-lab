@@ -11,7 +11,7 @@ End-to-end setup for a fresh host. The result is a self-hosted OpenAI-compatible
 | Disk | 50 GB (OS + Docker) | + `/data` partition, 500 GB+ |
 | OS | Ubuntu 22.04+ | Ubuntu 24.04 |
 
-The lab uses an **exclusive GPU strategy**: only one model backend holds VRAM at a time. A GTX 1660 (6 GB) comfortably runs 7B-class LLMs, Whisper large-v3, piper TTS, and xTTS.
+The lab uses an **exclusive GPU strategy**: only one model backend holds VRAM at a time. A GTX 1660 (6 GB) comfortably runs 7B-class LLMs, Whisper large-v3, piper TTS, and Qwen3-TTS. With two GPUs, set `GPU_COMPUTE` and `GPU_TRANSCRIBE` in `.env` (UUIDs from `nvidia-smi -L`): the LLM and voice cloning go to one card, transcription to the other, and each card gets its own VRAM budget.
 
 ---
 
@@ -143,7 +143,7 @@ Full reference — all variables with defaults:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AI_LAB_ADMIN_BOOTSTRAP_KEY` | *(required)* | Initial admin key |
+| `AI_LAB_ADMIN_BOOTSTRAP_KEY` | *(required)* | Startup gate only (min 8 chars) — not itself an API key, see §6 |
 | `AI_LAB_HOST` | `0.0.0.0` | Gateway listen host (inside container) |
 | `AI_LAB_BIND_ADDR` | `127.0.0.1` | Host interface to bind |
 | `AI_LAB_PORT` | `8080` | Host port |
@@ -153,7 +153,8 @@ Full reference — all variables with defaults:
 | `LLAMA_BASE_URL` | `http://llama:8080` | llama.cpp endpoint |
 | `WHISPER_BASE_URL` | `http://speaches:8000` | STT endpoint |
 | `PIPER_BASE_URL` | `http://speaches:8000` | TTS endpoint |
-| `XTTS_BASE_URL` | `http://xtts:8082` | xTTS endpoint |
+| `QWEN_TTS_BASE_URL` | `http://qwen-tts:8100` | Qwen3-TTS endpoint (voice cloning) |
+| `GPU_COMPUTE` / `GPU_TRANSCRIBE` | *(empty)* | Optional GPU UUIDs for a two-card host |
 | `MODEL_MANAGER_URL` | `http://model-manager:8090` | Resource switcher |
 | `MODEL_MANAGER_PROFILE` | `constrained_gpu` | `constrained_gpu` or `unified_memory` |
 | `LLAMA_NGL` | `33` | GPU layers for llama.cpp |
@@ -173,7 +174,7 @@ mkdir -p models/llm
 ln -sf qwen2.5-coder-7b-q4_k_m.gguf models/llm/active.gguf
 ```
 
-The `llama.cpp:server` image starts with `--ctx-size 8192`. Adjust in `docker-compose.yml` if needed.
+The `llama.cpp:server` image starts with `--ctx-size 131072` (128k) plus `-ngl 99 --n-cpu-moe 99` and a `q8_0` KV cache — tuned for a MoE model split across GPU+CPU. Adjust the `command:` in `docker-compose.yml` for your card and model.
 
 Use the switch script to change the active model without editing compose:
 
@@ -196,7 +197,7 @@ docker compose up -d
 ### Add model backends
 
 ```bash
-docker compose --profile models up -d llama speaches xtts
+docker compose --profile models up -d llama speaches qwen-tts
 ```
 
 Or all at once:
@@ -221,7 +222,8 @@ docker compose ps
 
 ## 6. Bootstrap: Create Projects and API Keys
 
-The gateway is running but has no usable keys yet (the bootstrap key is for admin operations only). Create a project and key:
+The gateway is running but has no usable API keys yet — `AI_LAB_ADMIN_BOOTSTRAP_KEY` only gates
+startup, it is not an API key and cannot be used to call the gateway. Create a project and key:
 
 ```bash
 # Load env (required for admin CLI)
@@ -237,6 +239,10 @@ docker compose run --rm --no-deps --entrypoint node gateway dist/admin/cli.js \
 # Key with voice cloning
 docker compose run --rm --no-deps --entrypoint node gateway dist/admin/cli.js \
   create-key --scopes chat,stt,tts,voice_clone my-project "voice client"
+
+# Admin key (satisfies every scope check, incl. cross-project job reads)
+docker compose run --rm --no-deps --entrypoint node gateway dist/admin/cli.js \
+  create-key --scopes admin my-project "admin"
 ```
 
 ### Model aliases
@@ -329,7 +335,7 @@ The gateway runs `applyMigrations()` on startup — new schema columns are added
 | Profile | Services added |
 | --- | --- |
 | *(default)* | `gateway`, `worker`, `redis`, `model-manager` |
-| `models` | + `llama`, `speaches`, `xtts`, `fish-speech` |
+| `models` | + `llama`, `speaches`, `qwen-tts`, `fish-speech`, `s1mini` |
 | `observability` | + `prometheus`, `grafana` |
 
 Named volumes:
@@ -340,7 +346,7 @@ Named volumes:
 | `ai-lab-logs` | Gateway and worker logs |
 | `redis-data` | BullMQ queue state |
 | `speaches-cache` | Whisper + piper model cache (`/home/ubuntu/.cache/huggingface`) |
-| `xtts-models` | xTTS model weights |
+| `qwen-tts-models` | Qwen3-TTS model weights |
 | `fish-speech-models` | Fish Speech checkpoints |
 | `prometheus-data` | Metrics TSDB |
 | `grafana-data` | Grafana dashboards |

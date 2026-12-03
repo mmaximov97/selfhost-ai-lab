@@ -21,6 +21,9 @@ COPY --from=prod-deps /app/node_modules ./node_modules
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
+# Named volumes copy ownership from the image on first use: without these dirs a fresh
+# volume is root-owned and the node user can't open the SQLite database (SQLITE_CANTOPEN).
+RUN mkdir -p /app/data /app/logs && chown node:node /app/data /app/logs
 USER node
 COPY --chown=node:node --from=build /app/dist ./dist
 EXPOSE 8080
