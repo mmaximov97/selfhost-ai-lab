@@ -26,7 +26,7 @@ components:
         id: { type: string, example: job_abc123 }
         object: { type: string, example: job }
         type: { type: string, example: audio.speech }
-        status: { type: string, enum: [queued, running, succeeded, failed] }
+        status: { type: string, enum: [queued, running, succeeded, failed, cancelled] }
         result: { type: object, nullable: true }
         error: { type: string, nullable: true }
         created_at: { type: string, format: date-time }
@@ -70,7 +70,7 @@ paths:
         {enable_thinking: false} or a generous max_tokens, else reasoning consumes the budget.
         Fast-path/slow-path: if the llama backend is active and the queue is idle you get a sync 200
         completion; otherwise the request is queued and you get 202 + a job envelope — poll /v1/jobs/{id}.
-        (The GPU is exclusive; llama may be swapped out for speaches/xtts.)
+        (The GPU is exclusive; llama may be swapped out for speaches/qwen-tts.)
       requestBody:
         required: true
         content:
@@ -153,7 +153,7 @@ paths:
                 file: { type: string, format: binary }
                 model: { type: string }
                 language: { type: string }
-                diarize: { type: boolean, default: false, description: "Annotate segments with speaker labels (worker activates speaches and runs both transcription and diarization)." }
+                diarize: { type: boolean, default: false, description: "Annotate segments with speaker labels (worker activates speaches and runs both transcription and diarization). Speakers are assigned per word: a Whisper segment is cut where the speaker changes, and each result segment carries words: [{start, end, word, speaker}] alongside start/end/text/speaker." }
       responses:
         "202": { description: Job, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -162,12 +162,15 @@ paths:
       summary: "Text-to-speech (scope: tts)"
       description: >
         model=local/piper synthesizes synchronously and returns audio bytes.
-        model=local/xtts enqueues an async audio.speech job (202) — poll
-        /v1/jobs/{id} then GET /v1/jobs/{id}/output. For XTTS, voice is either a
-        cloned profile id (vpc_..., also requires scope voice_clone and the
-        profile must belong to your project) or a built-in speaker
-        (male, calm_female, female). Optional tuning - speed, temperature,
-        repetition_penalty.
+        model=local/qwen-tts enqueues an async audio.speech job (202) — poll
+        /v1/jobs/{id} then GET /v1/jobs/{id}/output. voice must be a cloned
+        profile id (vpc_..., also requires scope voice_clone and the profile
+        must belong to your project); Qwen has no built-in speakers, so any
+        other voice is rejected with 400. Qwen supports ten languages (zh, en,
+        ja, ko, de, fr, ru, pt, es, it; default ru) and ignores speed,
+        temperature and repetition_penalty — those were XTTS-only tuning knobs
+        with no Qwen equivalent. model=local/xtts was retired on 2026-08-23 and
+        now returns 400.
       requestBody:
         required: true
         content:
@@ -176,21 +179,22 @@ paths:
               type: object
               required: [voice, input]
               properties:
-                model: { type: string, default: local/piper, example: local/xtts }
+                model: { type: string, default: local/piper, example: local/qwen-tts }
                 voice: { type: string, example: vpc_Em2nVMd9_Hhr }
                 input: { type: string, maxLength: 5000 }
                 language: { type: string, default: ru }
                 response_format: { type: string, example: wav }
-                speed: { type: number, minimum: 0.5, maximum: 2 }
-                temperature: { type: number, minimum: 0, maximum: 1 }
-                repetition_penalty: { type: number }
+                speed: { type: number, minimum: 0.5, maximum: 2, description: "Accepted but ignored — retired XTTS knob" }
+                temperature: { type: number, minimum: 0, maximum: 1, description: "Accepted but ignored — retired XTTS knob" }
+                repetition_penalty: { type: number, description: "Accepted but ignored — retired XTTS knob" }
       responses:
         "200": { description: Audio bytes (Piper path) }
-        "202": { description: Job (XTTS path), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "202": { description: Job (Qwen path), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "400": { description: "local/qwen-tts: voice is not a vpc_ profile id; or model=local/xtts (retired)" }
         "403": { description: vpc_ voice without voice_clone scope or cross-project }
         "404": { description: vpc_ profile not found }
         "429": { $ref: "#/components/responses/RateLimited" }
-        "503": { description: "Piper path: speaches backend not active — activate it or use model=local/xtts" }
+        "503": { description: "Piper path: speaches backend not active — activate it or use model=local/qwen-tts" }
   /v1/models:
     get:
       summary: List model aliases
@@ -223,6 +227,25 @@ paths:
         "200": { description: Job, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
         "404": { description: Not found }
         "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      summary: Cancel a job
+      description: >
+        Queued jobs leave the queue (200). Running jobs are asked to stop (202); the row
+        moves to `cancelled` either way. For `audio.transcription` this actually frees the
+        GPU: the worker aborts its in-flight backend request, so a running transcription
+        stops within roughly one chunk. For `chat.completion`, `audio.speech` and
+        `voice.clone.speech`, cancelling only stops the row from being
+        polled as still in progress — the in-flight backend request is not aborted, and the
+        attempt keeps running to its own completion (its eventual result is discarded, not
+        applied to the row). Already finished jobs answer 409.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "Cancelled before it started", content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "202": { description: "Running — stop requested", content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "403": { description: Another project's job }
+        "404": { description: Not found }
+        "409": { description: "Already succeeded, failed or cancelled" }
   /v1/jobs/{id}/output:
     get:
       summary: Download a job's audio output

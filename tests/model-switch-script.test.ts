@@ -29,12 +29,18 @@ async function createFakeDocker(tempDir: string) {
   return callsFile;
 }
 
+// Every case passes --models-dir explicitly. It used to rely on cwd alone, because the script's
+// default models_dir was the relative "models/llm"; once that default became an absolute host
+// path, from then on cwd isolated nothing — the suite drove the live model
+// directory instead of its fixture. "switches active.gguf" repointed the real active.gguf symlink,
+// while "dry-run" and "rejects unknown model names" passed vacuously against the real directory.
+// Do not drop these flags: without them, `npm test` on the GPU box silently switches the live model.
 describe("model-switch script", () => {
   it("switches active.gguf and restarts llama", async () => {
     const { projectDir, modelsDir } = await createProjectFixture();
     const callsFile = await createFakeDocker(projectDir);
 
-    const result = spawnSync("bash", [scriptPath, "qwen2.5-coder-7b"], {
+    const result = spawnSync("bash", [scriptPath, "--models-dir", modelsDir, "qwen2.5-coder-7b"], {
       cwd: projectDir,
       env: { ...process.env, PATH: `${projectDir}:${process.env.PATH ?? ""}` },
       encoding: "utf8",
@@ -54,7 +60,7 @@ describe("model-switch script", () => {
     const { projectDir, modelsDir } = await createProjectFixture();
     const callsFile = await createFakeDocker(projectDir);
 
-    const result = spawnSync("bash", [scriptPath, "--dry-run", "qwen2.5-coder-7b"], {
+    const result = spawnSync("bash", [scriptPath, "--models-dir", modelsDir, "--dry-run", "qwen2.5-coder-7b"], {
       cwd: projectDir,
       env: { ...process.env, PATH: `${projectDir}:${process.env.PATH ?? ""}` },
       encoding: "utf8",
@@ -69,9 +75,9 @@ describe("model-switch script", () => {
   });
 
   it("lists available gguf files", async () => {
-    const { projectDir } = await createProjectFixture();
+    const { projectDir, modelsDir } = await createProjectFixture();
 
-    const result = spawnSync("bash", [scriptPath, "--list"], {
+    const result = spawnSync("bash", [scriptPath, "--models-dir", modelsDir, "--list"], {
       cwd: projectDir,
       encoding: "utf8",
     });
@@ -82,9 +88,9 @@ describe("model-switch script", () => {
   });
 
   it("rejects unknown model names", async () => {
-    const { projectDir } = await createProjectFixture();
+    const { projectDir, modelsDir } = await createProjectFixture();
 
-    const result = spawnSync("bash", [scriptPath, "missing-model"], {
+    const result = spawnSync("bash", [scriptPath, "--models-dir", modelsDir, "missing-model"], {
       cwd: projectDir,
       encoding: "utf8",
     });

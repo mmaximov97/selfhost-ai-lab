@@ -1,13 +1,18 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
+import type { ModelManagerClient } from "../clients/model-manager-client.js";
 import { Readable, Transform } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { StringDecoder } from "node:string_decoder";
 import { z } from "zod";
 import { requireScope } from "../auth/auth-plugin.js";
 import { LlamaClient } from "../clients/llama-client.js";
-import { ApiError } from "../errors.js";
+import { ApiError, statusCodeOf } from "../errors.js";
 import { createQueuedJob } from "../jobs/job-service.js";
-import { requireModelCapability } from "../models/model-registry.js";
+import {
+  requireModelCapability,
+  requiresJsonSchemaCapability,
+  requiresToolsCapability,
+} from "../models/model-registry.js";
 import { recordUsage } from "../usage/usage-service.js";
 
 const chatRequestSchema = z
@@ -21,15 +26,6 @@ const chatRequestSchema = z
   })
   .passthrough();
 
-function statusCodeOf(error: unknown): number {
-  if (error instanceof Error && "statusCode" in error) {
-    const statusCode = Number((error as { statusCode: unknown }).statusCode);
-    if (Number.isInteger(statusCode) && statusCode >= 400) return statusCode;
-  }
-
-  return 500;
-}
-
 function parseChatRequest(body: unknown): z.infer<typeof chatRequestSchema> {
   const parsed = chatRequestSchema.safeParse(body);
   if (!parsed.success) {
@@ -37,21 +33,6 @@ function parseChatRequest(body: unknown): z.infer<typeof chatRequestSchema> {
   }
 
   return parsed.data;
-}
-
-function requiresToolsCapability(parsed: z.infer<typeof chatRequestSchema>): boolean {
-  return Array.isArray(parsed.tools) && parsed.tools.length > 0;
-}
-
-function requiresJsonSchemaCapability(parsed: z.infer<typeof chatRequestSchema>): boolean {
-  const responseFormat = parsed.response_format;
-  return (
-    !!responseFormat &&
-    (typeof responseFormat !== "object" ||
-      responseFormat === null ||
-      !("type" in responseFormat) ||
-      responseFormat.type !== "text")
-  );
 }
 
 function modelRewriteStream(backendModel: string, publicModel: string): Transform {
@@ -106,6 +87,37 @@ function toModelRewritingNodeStream(
   return source.pipe(rewritten);
 }
 
+const STREAM_LEASE_TTL_MS = 120_000;
+const STREAM_RETRY_AFTER_S = 10;
+
+/** Hold llama for the length of a stream. The lease call waits while the model
+ *  manager loads llama, so a stream simply starts later; if the GPU can't be had
+ *  (503) the client gets Retry-After rather than a job it can't read.
+ *  Returns an idempotent release. */
+async function acquireStreamLease(
+  modelManager: ModelManagerClient,
+  reply: FastifyReply,
+): Promise<() => void> {
+  let leaseId: string;
+  try {
+    ({ leaseId } = await modelManager.lease("llama", "chat", STREAM_LEASE_TTL_MS));
+  } catch (error) {
+    if (statusCodeOf(error) === 503) reply.header("retry-after", String(STREAM_RETRY_AFTER_S));
+    throw error;
+  }
+  const heartbeat = setInterval(() => {
+    void modelManager.renewLease(leaseId, STREAM_LEASE_TTL_MS).catch(() => {});
+  }, STREAM_LEASE_TTL_MS / 2);
+  heartbeat.unref?.();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    clearInterval(heartbeat);
+    void modelManager.releaseLease(leaseId);
+  };
+}
+
 export async function registerChatRoutes(app: FastifyInstance) {
   const llama = new LlamaClient(app.config.llamaBaseUrl);
 
@@ -116,7 +128,11 @@ export async function registerChatRoutes(app: FastifyInstance) {
 
     // Fast-path: llama active and nothing waiting → proceed synchronously
     // Slow-path: enqueue as async job
-    if (app.modelManager && app.jobQueue) {
+    // Streaming clients can't read a 202 job envelope (they retry, and each retry
+    // queues one more job), so they never take the slow path: they wait for llama
+    // under a lease below instead.
+    const wantsStream = parsed.stream === true;
+    if (app.modelManager && app.jobQueue && !wantsStream) {
       const [mmStatus, waitingCount] = await Promise.all([
         app.modelManager.status(),
         app.jobQueue.getWaitingCount(),
@@ -127,6 +143,7 @@ export async function registerChatRoutes(app: FastifyInstance) {
           app.repos,
           app.jobQueue,
           apiKey.projectId,
+          apiKey.id,
           "chat.completion",
           request.body,
         );
@@ -151,6 +168,10 @@ export async function registerChatRoutes(app: FastifyInstance) {
     if (requiresJsonSchemaCapability(parsed)) {
       requireModelCapability(alias, "json_schema");
     }
+
+    const releaseStreamLease = wantsStream && app.modelManager
+      ? await acquireStreamLease(app.modelManager, reply)
+      : () => {};
 
     try {
       const backendResult = await llama.chatCompletions({
@@ -179,12 +200,15 @@ export async function registerChatRoutes(app: FastifyInstance) {
         };
         stream.once("end", () => recordStreamUsage(200));
         stream.once("error", () => recordStreamUsage(502));
+        // "close" also fires when the client hangs up mid-stream.
+        stream.once("close", releaseStreamLease);
         return reply
           .header("content-type", backendResult.contentType)
           .header("cache-control", "no-cache")
           .send(stream);
       }
 
+      releaseStreamLease();
       const backendResponse = backendResult.data;
       const response = { ...backendResponse, model: alias.publicName };
 
@@ -201,6 +225,7 @@ export async function registerChatRoutes(app: FastifyInstance) {
 
       return response;
     } catch (error) {
+      releaseStreamLease();
       recordUsage(app.repos, {
         projectId: apiKey.projectId,
         apiKeyId: apiKey.id,

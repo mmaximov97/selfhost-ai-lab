@@ -5,11 +5,11 @@ import { describe, it, expect } from "vitest";
 const dir = join(process.cwd(), "docs-site");
 
 describe("docs-site static files", () => {
-  it("index.html is the guide with auth + xtts examples", () => {
+  it("index.html is the guide with auth + tts examples", () => {
     const html = readFileSync(join(dir, "index.html"), "utf8");
     expect(html).toContain("AI Lab API");
     expect(html).toContain("Authorization: Bearer");
-    expect(html).toContain("local/xtts");
+    expect(html).toContain("local/qwen-tts");
     expect(html).toContain("/docs/reference.html");
   });
 

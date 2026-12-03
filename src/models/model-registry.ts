@@ -19,3 +19,18 @@ export function requireModelCapability(
 
   return model;
 }
+
+export function requiresToolsCapability(payload: { tools?: unknown }): boolean {
+  return Array.isArray(payload.tools) && payload.tools.length > 0;
+}
+
+export function requiresJsonSchemaCapability(payload: { response_format?: unknown }): boolean {
+  const responseFormat = payload.response_format;
+  return (
+    !!responseFormat &&
+    (typeof responseFormat !== "object" ||
+      responseFormat === null ||
+      !("type" in responseFormat) ||
+      (responseFormat as { type?: unknown }).type !== "text")
+  );
+}

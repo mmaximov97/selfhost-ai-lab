@@ -69,3 +69,22 @@ CREATE TABLE IF NOT EXISTS voice_profiles (
   reference_text   TEXT,
   created_at       TEXT NOT NULL
 );
+
+-- Одна строка на каждый захват GPU через withLease.
+-- acquire_ms и work_ms держатся раздельно намеренно: слитые в одну длительность,
+-- они больше не отвечают на вопрос «задача была медленной из-за модели или из-за
+-- ожидания бэкенда», а именно он и заставил завести этот учёт.
+CREATE TABLE IF NOT EXISTS lease_events (
+  -- Без AUTOINCREMENT: он заводит служебную sqlite_sequence и ничего не даёт —
+  -- переиспользование id нам безразлично, а INTEGER PRIMARY KEY и так растёт.
+  id INTEGER PRIMARY KEY,
+  backend TEXT NOT NULL,
+  workload TEXT NOT NULL,
+  restarted INTEGER NOT NULL,
+  acquire_ms INTEGER NOT NULL,
+  work_ms INTEGER NOT NULL,
+  ok INTEGER NOT NULL,
+  job_id TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lease_events_created_at ON lease_events(created_at);

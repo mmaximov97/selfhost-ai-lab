@@ -9,6 +9,7 @@ import type { AppConfig } from "./config.js";
 import { createDatabase } from "./db/database.js";
 import { createRepositories } from "./db/repositories.js";
 import { ApiError, errorHandler } from "./errors.js";
+import type { CancelPublisher } from "./jobs/cancel-channel.js";
 import type { JobQueue } from "./jobs/job-service.js";
 import { ModelManagerClient } from "./clients/model-manager-client.js";
 import { logger } from "./logger.js";
@@ -16,6 +17,7 @@ import { httpDuration, httpRequests, registry } from "./metrics.js";
 import { newRequestId } from "./request-context.js";
 import { registerAudioRoutes } from "./routes/audio-routes.js";
 import { registerChatRoutes } from "./routes/chat-routes.js";
+import { registerDictateRoutes } from "./routes/dictate-routes.js";
 import { registerHealthRoutes } from "./routes/health-routes.js";
 import { registerJobRoutes } from "./routes/job-routes.js";
 import { registerModelRoutes } from "./routes/model-routes.js";
@@ -28,6 +30,7 @@ export interface BuildAppOptions {
   jobQueue?: JobQueue;
   logger?: false;
   modelManager?: ModelManagerClient;
+  cancelPublisher?: CancelPublisher;
 }
 
 export async function buildApp(options: BuildAppOptions) {
@@ -47,6 +50,7 @@ export async function buildApp(options: BuildAppOptions) {
   app.decorate("db", db);
   app.decorate("jobQueue", options.jobQueue ?? null);
   app.decorate("modelManager", options.modelManager ?? null);
+  app.decorate("cancelPublisher", options.cancelPublisher ?? null);
   app.decorate("repos", repos);
 
   app.addHook("onClose", async () => {
@@ -74,8 +78,11 @@ export async function buildApp(options: BuildAppOptions) {
   await registerModelRoutes(app);
   await registerChatRoutes(app);
   await registerAudioRoutes(app);
+  await registerDictateRoutes(app);
   await registerJobRoutes(app);
-  await registerVoiceProfileRoutes(app);
+  if (options.config.voiceCloneEnabled) {
+    await registerVoiceProfileRoutes(app);
+  }
 
   app.addHook("onResponse", async (request, reply) => {
     const route = request.routeOptions.url ?? "__unmatched__";

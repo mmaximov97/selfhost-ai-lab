@@ -1,9 +1,15 @@
 node_modules/
 dist/
 coverage/
-.env
-.env.local
+# Every .env variant holds real keys and stays local. Listing `.env` and
+# `.env.local` by name left siblings like `.env.bak-before-voiceclone` tracked,
+# one `git add -A` away from a repo that has a public-release lineage.
+.env*
+!.env.example
 .initial-api-key.json
+
+# Ad-hoc backups made while editing in place (e.g. scripts/model-switch.sh.bak).
+*.bak
 data/
 /models/
 logs/
@@ -15,3 +21,10 @@ logs/
 
 # Playwright MCP session artifacts (screenshots, snapshots, console logs)
 .playwright-mcp/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# git worktrees created for isolated task execution
+.claude/worktrees/

@@ -83,6 +83,45 @@ function multipartBody(parts: Array<
 // 16kHz mono 16-bit PCM silence: 5 seconds = 160,000 samples * 2 bytes = 320,000 bytes
 const FIVE_SECOND_PCM = Buffer.alloc(16000 * 2 * 5)
 
+describe("voice profile routes availability", () => {
+  let app: Awaited<ReturnType<typeof makeTestApp>> | undefined
+
+  afterEach(async () => {
+    await app?.close()
+    app = undefined
+  })
+
+  it("404s on /v1/voice-profiles when VOICE_CLONE_ENABLED is not set", async () => {
+    app = await makeTestApp()
+    const project = app.repos.projects.create("voice-disabled")
+    const key = createApiKey("voice key", ["voice_clone"])
+    app.repos.apiKeys.create({ projectId: project.id, ...key.record })
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/voice-profiles",
+      headers: { authorization: `Bearer ${key.plaintext}` },
+    })
+
+    expect(res.statusCode).toBe(404)
+  })
+
+  it("serves /v1/voice-profiles when VOICE_CLONE_ENABLED=true", async () => {
+    app = await makeTestApp({ voiceCloneEnabled: true })
+    const project = app.repos.projects.create("voice-enabled")
+    const key = createApiKey("voice key", ["voice_clone"])
+    app.repos.apiKeys.create({ projectId: project.id, ...key.record })
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/v1/voice-profiles",
+      headers: { authorization: `Bearer ${key.plaintext}` },
+    })
+
+    expect(res.statusCode).toBe(200)
+  })
+})
+
 describe("voice profile routes", () => {
   let app: Awaited<ReturnType<typeof makeTestApp>> | undefined
 
@@ -92,7 +131,7 @@ describe("voice profile routes", () => {
   })
 
   async function makeVoiceApp() {
-    app = await makeTestApp()
+    app = await makeTestApp({ voiceCloneEnabled: true })
     const project = app.repos.projects.create("voice-test-project")
     const key = createApiKey("voice key", ["voice_clone"])
     app.repos.apiKeys.create({ projectId: project.id, ...key.record })

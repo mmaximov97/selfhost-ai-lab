@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What This Is
 
-AI Lab is a self-hosted OpenAI-compatible gateway written in TypeScript (Fastify). It routes chat/STT/TTS requests to local inference backends (llama.cpp, Speaches), enforces API key auth with scopes, records usage in SQLite, and exposes Prometheus metrics. It runs as a Docker Compose appliance.
+AI Lab is a self-hosted OpenAI-compatible gateway written in TypeScript (Fastify). It routes chat/STT/TTS requests to local inference backends (llama.cpp, Speaches) and voice-cloning requests to Qwen3-TTS or Fish Speech, enforces API key auth with scopes, records usage in SQLite, and exposes Prometheus metrics. It runs as a Docker Compose appliance.
 
 ## Commands
 
@@ -46,13 +46,21 @@ src/
     chat-routes.ts    — POST /v1/chat/completions → proxies to llama.cpp
     audio-routes.ts   — POST /v1/audio/transcriptions + /speech → proxies to Speaches
     model-routes.ts   — GET /v1/models → reads model_aliases table
-    job-routes.ts     — POST/GET /v1/jobs (async job foundation)
+    job-routes.ts     — POST/GET/DELETE /v1/jobs (async jobs, cancellation)
+    dictate-routes.ts — POST /v1/dictate: fast Whisper + s1mini cleanup
+    voice-profile-routes.ts — /v1/voice-profiles (only when VOICE_CLONE_ENABLED=true)
     health-routes.ts  — /healthz, /readyz
   clients/
     llama-client.ts         — HTTP client for llama.cpp (streaming + non-streaming)
     whisper-client.ts       — HTTP client for Whisper/Speaches STT
     piper-client.ts         — HTTP client for Piper/Speaches TTS
-    model-manager-client.ts — HTTP client for the model-manager sidecar (status, activate)
+    qwen-tts-client.ts      — HTTP client for the Qwen3-TTS server (src/qwen-tts-server)
+    fish-speech-client.ts   — HTTP client for Fish Speech
+    s1mini-client.ts        — HTTP client for the CPU cleanup model behind /v1/dictate
+    model-manager-client.ts — HTTP client for the model-manager sidecar (status, activate, lease)
+  model-manager/     — separate sidecar image; starts/stops GPU backends via the Docker socket
+    manager.ts        — VRAM budget and leases per GPU; evicts idle backends to admit a workload
+    profiles.ts       — backends, per-workload VRAM costs, GPU pools (<BACKEND>_GPU)
   models/
     model-registry.ts — requireModelCapability() guard used by routes
   jobs/
@@ -77,7 +85,9 @@ admin/
 
 **Model aliases.** Clients use stable public names (e.g. `local/agent`). The `model_aliases` table maps these to the backend model name sent to llama.cpp. Admin CLI manages aliases; routes resolve them through `repos.modelAliases`.
 
-**Async jobs.** `POST /v1/jobs` creates a DB record then enqueues to BullMQ (Redis). The worker process (`src/jobs/worker.ts`) processes jobs separately. If no `jobQueue` is provided (e.g. in tests), jobs are created in the DB but not enqueued.
+**GPU leases.** Anything that uses a GPU backend takes a lease from model-manager (`withLease`), which loads the backend if needed and evicts idle ones to stay inside the card's VRAM budget. With `GPU_COMPUTE`/`GPU_TRANSCRIBE` set, each card is budgeted separately.
+
+**Async jobs.** `POST /v1/jobs` creates a DB record then enqueues to BullMQ (Redis). Non-streaming `/v1/chat/completions` falls back to a job (202) when llama isn't active or jobs are waiting; streaming requests never do — they hold a llama lease for the length of the stream. The worker process (`src/jobs/worker.ts`) processes jobs separately. If no `jobQueue` is provided (e.g. in tests), jobs are created in the DB but not enqueued.
 
 **Backend availability guard.** Audio routes check `app.modelManager?.status()` before forwarding to a backend. If the required backend (e.g. `speaches` for Piper TTS) is not listed in `active_backends`, the route throws `ApiError 503 backend_unavailable`. The check is skipped when `modelManager` is `null`.
 
@@ -87,8 +97,8 @@ Tests use an in-memory SQLite database. `tests/helpers/test-app.ts` exports `mak
 
 ### Docker Compose Profiles
 
-- (default) — `redis`, `gateway`
-- `--profile models` — adds `llama` (llama.cpp)
+- (default) — `redis`, `gateway`, `worker`, `model-manager`
+- `--profile models` — adds `llama`, `speaches`, `qwen-tts`, `fish-speech`, `s1mini`
 - `--profile observability` — adds `prometheus`, `grafana`
 
 The `worker` service runs the BullMQ worker. Admin commands run via `docker compose run --rm --no-deps --entrypoint node gateway dist/admin/cli.js`.

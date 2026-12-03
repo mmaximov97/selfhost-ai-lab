@@ -3,52 +3,8 @@ import { createApiKey } from "../src/auth/api-keys.js";
 import { SYNC_AUDIO_UPLOAD_FILE_LIMIT_BYTES, buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { makeFakePiperServer, makeFakeWhisperServer } from "./helpers/fake-backends.js";
+import { multipartBody } from "./helpers/multipart.js";
 import type { ModelManagerClient } from "../src/clients/model-manager-client.js";
-
-function multipartBody(parts: Array<{ name: string; value: string } | {
-  name: string;
-  filename: string;
-  contentType: string;
-  bytes: Uint8Array;
-}>) {
-  const boundary = "----ai-lab-test-boundary";
-  const chunks: Buffer[] = [];
-
-  for (const part of parts) {
-    chunks.push(Buffer.from(`--${boundary}\r\n`));
-    if ("filename" in part) {
-      chunks.push(
-        Buffer.from(
-          [
-            `Content-Disposition: form-data; name="${part.name}"; filename="${part.filename}"`,
-            `Content-Type: ${part.contentType}`,
-            "",
-            "",
-          ].join("\r\n"),
-        ),
-      );
-      chunks.push(Buffer.from(part.bytes));
-      chunks.push(Buffer.from("\r\n"));
-    } else {
-      chunks.push(
-        Buffer.from(
-          [
-            `Content-Disposition: form-data; name="${part.name}"`,
-            "",
-            part.value,
-            "",
-          ].join("\r\n"),
-        ),
-      );
-    }
-  }
-
-  chunks.push(Buffer.from(`--${boundary}--\r\n`));
-  return {
-    body: Buffer.concat(chunks),
-    contentType: `multipart/form-data; boundary=${boundary}`,
-  };
-}
 
 describe("audio routes", () => {
   let gateway: Awaited<ReturnType<typeof buildApp>> | undefined;
@@ -357,11 +313,21 @@ describe("audio routes", () => {
     ]);
   });
 
-  it("returns 503 when Piper TTS requested but speaches is not the active backend", async () => {
+  it("holds a speaches lease for the duration of a Piper synthesis", async () => {
     piper = await makeFakePiperServer();
+    const events: string[] = [];
     const fakeModelManager = {
-      status: async () => ({ profile: "constrained_gpu" as const, active_backends: ["llama" as const], switching: false }),
+      status: async () => ({ profile: "constrained_gpu" as const, active_backends: ["speaches" as const], switching: false }),
       activate: async () => {},
+      restart: async () => {},
+      withLease: async (_b: string, _w: string, fn: () => Promise<unknown>) => {
+        events.push("lease");
+        try {
+          return await fn();
+        } finally {
+          events.push("release");
+        }
+      },
     } as unknown as ModelManagerClient;
     gateway = await buildApp({
       logger: false,
@@ -372,7 +338,7 @@ describe("audio routes", () => {
       }),
       modelManager: fakeModelManager,
     });
-    const project = gateway.repos.projects.create("tts-backend-inactive");
+    const project = gateway.repos.projects.create("tts-lease");
     const key = createApiKey("tts key", ["tts"]);
     gateway.repos.apiKeys.create({ projectId: project.id, ...key.record });
 
@@ -383,10 +349,8 @@ describe("audio routes", () => {
       payload: { model: "local/piper", voice: "en_US-lessac-medium", input: "hello", response_format: "wav" },
     });
 
-    expect(res.statusCode).toBe(503);
-    expect(res.json()).toMatchObject({ error: { code: "backend_unavailable" } });
-    expect(piper.requests).toEqual([]);
-    expect(gateway.repos.usage.count()).toBe(0);
+    expect(res.statusCode).toBe(200);
+    expect(events).toEqual(["lease", "release"]);
   });
 
   it("forwards speech response format to the TTS backend", async () => {
@@ -497,9 +461,12 @@ describe("audio routes", () => {
     });
   }
 
-  it("enqueues an audio.speech job for model=local/xtts with a built-in speaker", async () => {
+  // Replaces the old built-in-speaker test: xtts was the only backend with built-in
+  // speakers, and it was retired 2026-08-23. The named 400 matters — without it the
+  // request would fall through to the sync piper path and fail as an unknown voice.
+  it("rejects the retired model=local/xtts with a 400 naming the replacement", async () => {
     gateway = await makeSpeechGateway();
-    const project = gateway.repos.projects.create("xtts");
+    const project = gateway.repos.projects.create("xtts-retired");
     const key = createApiKey("tts key", ["tts"]);
     gateway.repos.apiKeys.create({ projectId: project.id, ...key.record });
 
@@ -510,21 +477,15 @@ describe("audio routes", () => {
       payload: { model: "local/xtts", voice: "female_calm", input: "Привет", temperature: 0.8 },
     });
 
-    expect(res.statusCode).toBe(202);
-    const body = res.json();
-    expect(body).toMatchObject({ object: "job", type: "audio.speech", status: "queued" });
-    const stored = gateway.repos.jobs.find(body.id);
-    expect(stored?.request).toMatchObject({
-      provider: "xtts", speaker_wav: "female_calm", input: "Привет", language: "ru", temperature: 0.8,
-    });
-    expect(gateway.repos.usage.list()).toMatchObject([
-      { endpoint: "/v1/audio/speech", model: "local/xtts", inputCharacters: 6, statusCode: 202 },
-    ]);
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe("invalid_request");
+    expect(res.json().error.message).toContain("local/qwen-tts");
+    expect(gateway.repos.jobs.count()).toBe(0);
   });
 
   it("resolves a vpc_ voice to the profile audioPath when scoped", async () => {
     gateway = await makeSpeechGateway();
-    const project = gateway.repos.projects.create("xtts-clone");
+    const project = gateway.repos.projects.create("qwen-clone");
     const key = createApiKey("tts+clone key", ["tts", "voice_clone"]);
     gateway.repos.apiKeys.create({ projectId: project.id, ...key.record });
     const profile = gateway.repos.voiceProfiles.create({
@@ -536,7 +497,7 @@ describe("audio routes", () => {
       method: "POST",
       url: "/v1/audio/speech",
       headers: { authorization: `Bearer ${key.plaintext}` },
-      payload: { model: "local/xtts", voice: profile.id, input: "hi" },
+      payload: { model: "local/qwen-tts", voice: profile.id, input: "hi" },
     });
 
     expect(res.statusCode).toBe(202);
@@ -546,7 +507,7 @@ describe("audio routes", () => {
 
   it("rejects a vpc_ voice without voice_clone scope", async () => {
     gateway = await makeSpeechGateway();
-    const project = gateway.repos.projects.create("xtts-noscope");
+    const project = gateway.repos.projects.create("qwen-noscope");
     const key = createApiKey("tts only", ["tts"]);
     gateway.repos.apiKeys.create({ projectId: project.id, ...key.record });
 
@@ -554,7 +515,7 @@ describe("audio routes", () => {
       method: "POST",
       url: "/v1/audio/speech",
       headers: { authorization: `Bearer ${key.plaintext}` },
-      payload: { model: "local/xtts", voice: "vpc_whatever", input: "hi" },
+      payload: { model: "local/qwen-tts", voice: "vpc_whatever", input: "hi" },
     });
 
     expect(res.statusCode).toBe(403);
@@ -563,7 +524,7 @@ describe("audio routes", () => {
 
   it("returns 404 for an unknown vpc_ profile", async () => {
     gateway = await makeSpeechGateway();
-    const project = gateway.repos.projects.create("xtts-missing");
+    const project = gateway.repos.projects.create("qwen-missing");
     const key = createApiKey("tts+clone", ["tts", "voice_clone"]);
     gateway.repos.apiKeys.create({ projectId: project.id, ...key.record });
 
@@ -571,7 +532,7 @@ describe("audio routes", () => {
       method: "POST",
       url: "/v1/audio/speech",
       headers: { authorization: `Bearer ${key.plaintext}` },
-      payload: { model: "local/xtts", voice: "vpc_missing", input: "hi" },
+      payload: { model: "local/qwen-tts", voice: "vpc_missing", input: "hi" },
     });
 
     expect(res.statusCode).toBe(404);
@@ -591,10 +552,52 @@ describe("audio routes", () => {
       method: "POST",
       url: "/v1/audio/speech",
       headers: { authorization: `Bearer ${key.plaintext}` },
-      payload: { model: "local/xtts", voice: profile.id, input: "hi" },
+      payload: { model: "local/qwen-tts", voice: profile.id, input: "hi" },
     });
 
     expect(res.statusCode).toBe(403);
+  });
+
+  it("routes local/qwen-tts to the qwen provider and carries the profile id", async () => {
+    gateway = await makeSpeechGateway();
+    const project = gateway.repos.projects.create("qwen-tts");
+    const key = createApiKey("tts+clone key", ["tts", "voice_clone"]);
+    gateway.repos.apiKeys.create({ projectId: project.id, ...key.record });
+    // Create a profile first, then request speech with its vpc_ id.
+    const profile = gateway.repos.voiceProfiles.create({
+      projectId: project.id, name: "ref", audioPath: "/app/data/voice-profiles/vpc_x.wav",
+      durationSeconds: 12, referenceText: "Это референс",
+    });
+
+    const res = await gateway.inject({
+      method: "POST", url: "/v1/audio/speech",
+      headers: { authorization: `Bearer ${key.plaintext}` },
+      payload: { model: "local/qwen-tts", voice: profile.id, input: "Привет" },
+    });
+
+    expect(res.statusCode).toBe(202);
+    const job = gateway.repos.jobs.find(res.json().id)!;
+    expect(job.request).toMatchObject({
+      provider: "qwen",
+      voice_id: profile.id,
+      speaker_wav: "/app/data/voice-profiles/vpc_x.wav",
+    });
+  });
+
+  it("rejects local/qwen-tts with a non-profile voice", async () => {
+    gateway = await makeSpeechGateway();
+    const project = gateway.repos.projects.create("qwen-tts-noprofile");
+    const key = createApiKey("tts+clone key", ["tts", "voice_clone"]);
+    gateway.repos.apiKeys.create({ projectId: project.id, ...key.record });
+
+    const res = await gateway.inject({
+      method: "POST", url: "/v1/audio/speech",
+      headers: { authorization: `Bearer ${key.plaintext}` },
+      payload: { model: "local/qwen-tts", voice: "male", input: "Привет" },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe("invalid_request");
   });
 
   describe("diarization", () => {
@@ -691,82 +694,5 @@ describe("audio routes", () => {
       const job = gateway.repos.jobs.find(res.json<{ id: string }>().id);
       expect((job!.request as { diarize?: boolean }).diarize).toBe(true);
     });
-  });
-});
-
-import { XttsClient, DEFAULT_XTTS_SETTINGS } from "../src/clients/xtts-client.js";
-
-describe("XttsClient", () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it("synthesize() calls POST /tts_to_audio and returns bytes", async () => {
-    const fakeBytes = Buffer.from("fake-audio-data");
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: true,
-      headers: { get: () => "audio/wav" },
-      arrayBuffer: async () => fakeBytes.buffer,
-    }));
-    const client = new XttsClient("http://xtts:8082");
-    const result = await client.synthesize({
-      text: "Hello world",
-      speakerWavPath: "/voice-profiles/vpc_test.wav",
-      language: "ru",
-    });
-    expect(result.bytes.length).toBeGreaterThan(0);
-    expect(result.contentType).toBe("audio/wav");
-  });
-
-  it("synthesize() throws ApiError when backend unavailable", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("ECONNREFUSED")));
-    const client = new XttsClient("http://xtts:8082");
-    await expect(
-      client.synthesize({ text: "hi", speakerWavPath: "/x.wav", language: "en" }),
-    ).rejects.toThrow("XTTS backend is unavailable");
-  });
-
-  it("synthesize() throws ApiError on non-ok response", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: false,
-      status: 500,
-    }));
-    const client = new XttsClient("http://xtts:8082");
-    await expect(
-      client.synthesize({ text: "hi", speakerWavPath: "/x.wav", language: "en" }),
-    ).rejects.toThrow("XTTS backend returned HTTP 500");
-  });
-
-  it("setSettings() POSTs the full settings object to /set_tts_settings", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
-    vi.stubGlobal("fetch", fetchMock);
-    const client = new XttsClient("http://xtts:8082");
-
-    await client.setSettings({ ...DEFAULT_XTTS_SETTINGS, speed: 1.5 });
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe("http://xtts:8082/set_tts_settings");
-    expect(init.method).toBe("POST");
-    const sent = JSON.parse(init.body);
-    expect(sent.speed).toBe(1.5);
-    expect(sent.temperature).toBe(DEFAULT_XTTS_SETTINGS.temperature);
-    expect(sent.repetition_penalty).toBe(DEFAULT_XTTS_SETTINGS.repetition_penalty);
-  });
-
-  it("setSettings() throws ApiError when backend unavailable", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("ECONNREFUSED")));
-    const client = new XttsClient("http://xtts:8082");
-    await expect(client.setSettings(DEFAULT_XTTS_SETTINGS)).rejects.toThrow(
-      "XTTS backend is unavailable",
-    );
-  });
-
-  it("setSettings() throws ApiError on non-ok response", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 500 }));
-    const client = new XttsClient("http://xtts:8082");
-    await expect(client.setSettings(DEFAULT_XTTS_SETTINGS)).rejects.toThrow(
-      "XTTS backend returned HTTP 500",
-    );
   });
 });

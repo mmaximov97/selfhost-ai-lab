@@ -5,14 +5,24 @@ import { z } from "zod";
 import { requireScope } from "../auth/auth-plugin.js";
 import { PiperClient } from "../clients/piper-client.js";
 import { WhisperClient } from "../clients/whisper-client.js";
-import { ApiError } from "../errors.js";
+import { ApiError, statusCodeOf } from "../errors.js";
 import { createQueuedJob } from "../jobs/job-service.js";
 import { mergeTranscriptWithDiarization } from "../jobs/diarization.js";
 import { recordUsage } from "../usage/usage-service.js";
+import { readMultipartForm } from "./multipart.js";
 
 const ASYNC_UPLOAD_SIZE_LIMIT = 2 * 1024 * 1024 * 1024; // 2 GB
 
-const XTTS_MODELS = new Set(["local/xtts"]);
+// Was a Set of XTTS-only models, then a provider map. Only qwen serves cloning
+// now, but it stays a map: the shape is what the retirement check below leans on.
+const CLONE_MODELS = new Map<string, "qwen">([
+  ["local/qwen-tts", "qwen"],
+]);
+
+// Retired 2026-08-23 with the xtts backend. Named explicitly because dropping the
+// entry alone would let `local/xtts` fall through to the sync piper path and fail
+// as an unknown speaches voice, which tells the caller nothing about the move.
+const RETIRED_MODELS = new Map<string, string>([["local/xtts", "local/qwen-tts"]]);
 
 const speechSchema = z.object({
   model: z.string().default("local/piper"),
@@ -24,15 +34,6 @@ const speechSchema = z.object({
   temperature: z.number().min(0).max(1).optional(),
   repetition_penalty: z.number().positive().optional(),
 });
-
-function statusCodeOf(error: unknown): number {
-  if (error instanceof Error && "statusCode" in error) {
-    const statusCode = Number((error as { statusCode: unknown }).statusCode);
-    if (Number.isInteger(statusCode) && statusCode >= 400) return statusCode;
-  }
-
-  return 500;
-}
 
 function parseSpeechRequest(body: unknown): z.infer<typeof speechSchema> {
   const parsed = speechSchema.safeParse(body);
@@ -51,6 +52,10 @@ export async function registerAudioRoutes(app: FastifyInstance) {
     const apiKey = requireScope(request, "stt");
     const started = Date.now();
 
+    const { form, fields } = await readMultipartForm(request);
+
+    const model = fields.get("model") ?? "local/whisper";
+
     if (app.modelManager) {
       const mmStatus = await app.modelManager.status();
       if (!mmStatus.active_backends.includes("speaches")) {
@@ -61,30 +66,6 @@ export async function registerAudioRoutes(app: FastifyInstance) {
         );
       }
     }
-
-    const form = new FormData();
-    const fields = new Map<string, string>();
-
-    for await (const part of request.parts()) {
-      if (part.type === "file") {
-        const chunks: Buffer[] = [];
-        for await (const chunk of part.file) {
-          chunks.push(Buffer.from(chunk));
-        }
-        const bytes = Buffer.concat(chunks);
-        form.append(
-          part.fieldname,
-          new Blob([new Uint8Array(bytes)], { type: part.mimetype }),
-          part.filename,
-        );
-      } else {
-        const value = String(part.value);
-        fields.set(part.fieldname, value);
-        form.append(part.fieldname, value);
-      }
-    }
-
-    const model = fields.get("model") ?? "local/whisper";
     const diarize = fields.get("diarize") === "true";
     if (diarize) form.set("response_format", "verbose_json");
 
@@ -169,6 +150,7 @@ export async function registerAudioRoutes(app: FastifyInstance) {
         app.repos,
         app.jobQueue,
         apiKey.projectId,
+        apiKey.id,
         "audio.transcription",
         { filePath, filename, language, model, diarize },
       );
@@ -196,8 +178,19 @@ export async function registerAudioRoutes(app: FastifyInstance) {
     const apiKey = requireScope(request, "tts");
     const payload = parseSpeechRequest(request.body);
 
-    if (XTTS_MODELS.has(payload.model)) {
+    const replacement = RETIRED_MODELS.get(payload.model);
+    if (replacement) {
+      throw new ApiError(
+        `${payload.model} has been retired — use ${replacement} with a vpc_ voice profile`,
+        400,
+        "invalid_request",
+      );
+    }
+
+    const provider = CLONE_MODELS.get(payload.model);
+    if (provider) {
       let speakerWav = payload.voice;
+      let voiceId: string | undefined;
       if (payload.voice.startsWith("vpc_")) {
         requireScope(request, "voice_clone");
         const profile = app.repos.voiceProfiles.find(payload.voice);
@@ -208,15 +201,27 @@ export async function registerAudioRoutes(app: FastifyInstance) {
           throw new ApiError("Cannot use another project's voice profile", 403, "forbidden");
         }
         speakerWav = profile.audioPath;
+        voiceId = profile.id;
+      } else if (provider === "qwen") {
+        // The retired xtts shipped built-in speakers ("male", "calm_female", …).
+        // Qwen has no equivalent, so silently substituting one would hand back a
+        // stranger's voice.
+        throw new ApiError(
+          "local/qwen-tts requires a voice profile — pass a vpc_ voice id",
+          400,
+          "invalid_request",
+        );
       }
 
       const job = await createQueuedJob(
         app.repos,
         app.jobQueue,
         apiKey.projectId,
+        apiKey.id,
         "audio.speech",
         {
-          provider: "xtts",
+          provider,
+          voice_id: voiceId,
           speaker_wav: speakerWav,
           input: payload.input,
           language: payload.language ?? "ru",
@@ -246,20 +251,11 @@ export async function registerAudioRoutes(app: FastifyInstance) {
       });
     }
 
-    if (app.modelManager) {
-      const mmStatus = await app.modelManager.status();
-      if (!mmStatus.active_backends.includes("speaches")) {
-        throw new ApiError(
-          "TTS backend (Piper) is not active. Activate speaches via the model manager, or use model=local/xtts (async).",
-          503,
-          "backend_unavailable",
-        );
-      }
-    }
-
     const started = Date.now();
     try {
-      const result = await piper.synthesize(payload);
+      const result = app.modelManager
+        ? await app.modelManager.withLease("speaches", "tts", () => piper.synthesize(payload))
+        : await piper.synthesize(payload);
       recordUsage(app.repos, {
         projectId: apiKey.projectId,
         apiKeyId: apiKey.id,

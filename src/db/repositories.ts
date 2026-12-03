@@ -57,6 +57,18 @@ export interface ModelAliasRecord {
   createdAt: string;
 }
 
+export interface LeaseEventInput {
+  backend: string;
+  workload: string;
+  restarted: boolean;
+  /** Ожидание GPU: сюда попадает поднятие или перезапуск контейнера. */
+  acquireMs: number;
+  /** Полезная работа под уже выданной арендой. */
+  workMs: number;
+  ok: boolean;
+  jobId: string | null;
+}
+
 export interface UsageEventInput {
   projectId: string;
   apiKeyId: string;
@@ -538,8 +550,22 @@ export function createRepositories(db: SqliteDatabase) {
 
         return row ? mapJob(row) : null;
       },
-      markRunning(id: string) {
-        db.prepare(
+      /**
+       * `status <> 'cancelled'` matters here even more than on `markSucceeded`: this
+       * is the single point where every attempt of every job type begins, including
+       * retries. Without the guard, a job cancelled while it sat `running` between
+       * backoff attempts (`recordFailedAttempt` deliberately leaves the row there —
+       * the 2026-08-17 incident fix) would be flipped straight back to `running` by
+       * the next attempt BullMQ runs, clearing `finished_at` and letting the job
+       * finish for real — `succeeded`, after the user cancelled it. The same hole
+       * opens on a stalled-job requeue after a worker restart, and on the queued
+       * job whose `remove()` lost the race with the worker picking it up.
+       *
+       * Returns whether a row actually moved, so the processor can refuse to start
+       * on a cancelled row instead of resurrecting it.
+       */
+      markRunning(id: string): boolean {
+        const info = db.prepare(
           `
             UPDATE jobs
             SET status = 'running',
@@ -547,10 +573,18 @@ export function createRepositories(db: SqliteDatabase) {
                 finished_at = NULL,
                 error = NULL,
                 result_json = NULL
-            WHERE id = ?
+            WHERE id = ? AND status <> 'cancelled'
           `,
         ).run(nowIso(), id);
+        return info.changes > 0;
       },
+      /**
+       * `status <> 'cancelled'` matters: a cancellation can land (from the route,
+       * a separate OS process) exactly as the worker's own attempt is finishing,
+       * with no abort ever firing on this side. Without the guard this UPDATE would
+       * still run and overwrite the cancelled row with a real result, making the
+       * DB lie about the fact that the user cancelled the job.
+       */
       markSucceeded(id: string, result: unknown) {
         db.prepare(
           `
@@ -559,21 +593,80 @@ export function createRepositories(db: SqliteDatabase) {
                 result_json = ?,
                 error = NULL,
                 finished_at = ?
-            WHERE id = ?
+            WHERE id = ? AND status <> 'cancelled'
           `,
         ).run(JSON.stringify(result), nowIso(), id);
       },
-      markFailed(id: string, error: string) {
+      /**
+       * `result` carries output a processor salvaged before failing — a transcript whose
+       * later chunks died, say. The row still reads `failed`, because a truncated result
+       * presented as success gets consumed as if it were whole; keeping it only spares the
+       * caller from re-running an hour of GPU time to see what was already produced.
+       *
+       * `status <> 'cancelled'` for the same reason as `markSucceeded`: a cancellation can
+       * land right as the worker's own attempt is finishing with an error, and overwriting
+       * a cancelled row with "failed" would both lie to the user (they asked for this) and
+       * page an operator — `src/monitor/db.ts` selects `status = 'failed'` for the outage
+       * alert, so an unguarded write here turns a cancel button into a false page.
+       */
+      markFailed(id: string, error: string, result?: unknown) {
         db.prepare(
           `
             UPDATE jobs
             SET status = 'failed',
                 error = ?,
-                result_json = NULL,
+                result_json = ?,
                 finished_at = ?
-            WHERE id = ?
+            WHERE id = ? AND status <> 'cancelled'
           `,
-        ).run(error, nowIso(), id);
+        ).run(error, result === undefined ? null : JSON.stringify(result), nowIso(), id);
+      },
+      /**
+       * Cancel a job that has not finished yet.
+       *
+       * The worker is a SEPARATE OS PROCESS writing the same SQLite file, so a
+       * status read here can go stale before a caller acts on it — Node's
+       * single-threadedness buys nothing against another process. The read of
+       * the current status and the conditional write both happen inside one
+       * `db.transaction`, which better-sqlite3 runs synchronously as a single
+       * BEGIN/COMMIT: no `markRunning` from the worker can land between them.
+       *
+       * Returns whether a row actually moved, and the status observed the
+       * instant before the move (or before the no-op). Callers MUST branch on
+       * `previousStatus`, not on a `find()` read taken earlier — that read is
+       * exactly the stale value this transaction exists to not trust. `error`
+       * stays NULL: a cancellation is not a failure, and the consumer shows it
+       * differently — the user asked for it.
+       *
+       * Run `.immediate()` rather than the default deferred form: a deferred
+       * transaction takes only a SHARED lock for its opening SELECT, so the
+       * worker's own write could slip into the gap before this transaction
+       * escalates to RESERVED and collide with it (SQLITE_BUSY after the busy
+       * timeout, not a wrong answer). `.immediate()` takes the write lock
+       * up front, so the worker's write simply waits its turn instead.
+       */
+      markCancelled(id: string): { cancelled: boolean; previousStatus: JobStatus | null } {
+        const cancel = db.transaction((jobId: string) => {
+          const row = db.prepare("SELECT status FROM jobs WHERE id = ?").get(jobId) as
+            | { status: JobStatus }
+            | undefined;
+          if (!row) return { cancelled: false, previousStatus: null };
+          if (row.status !== "queued" && row.status !== "running") {
+            return { cancelled: false, previousStatus: row.status };
+          }
+
+          db.prepare(
+            `
+              UPDATE jobs
+              SET status = 'cancelled',
+                  error = NULL,
+                  finished_at = ?
+              WHERE id = ?
+            `,
+          ).run(nowIso(), jobId);
+          return { cancelled: true, previousStatus: row.status };
+        });
+        return cancel.immediate(id);
       },
       count(): number {
         const row = db.prepare("SELECT COUNT(*) AS count FROM jobs").get() as {
@@ -582,6 +675,27 @@ export function createRepositories(db: SqliteDatabase) {
         return row.count;
       },
     },
+    leaseEvents: {
+      create(input: LeaseEventInput) {
+        db.prepare(
+          `
+            INSERT INTO lease_events (
+              backend, workload, restarted, acquire_ms, work_ms, ok, job_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+        ).run(
+          input.backend,
+          input.workload,
+          input.restarted ? 1 : 0,
+          Math.round(input.acquireMs),
+          Math.round(input.workMs),
+          input.ok ? 1 : 0,
+          input.jobId,
+          new Date().toISOString(),
+        );
+      },
+    },
+
     usage: {
       create(input: UsageEventInput) {
         db.prepare(
@@ -712,6 +826,9 @@ export function createRepositories(db: SqliteDatabase) {
           .get(id) as VoiceProfileRow | undefined;
 
         return row ? mapVoiceProfile(row) : null;
+      },
+      setReferenceText(id: string, referenceText: string): void {
+        db.prepare("UPDATE voice_profiles SET reference_text = ? WHERE id = ?").run(referenceText, id);
       },
       listByProject(projectId: string): VoiceProfileRecord[] {
         const rows = db

@@ -53,15 +53,15 @@ curl -s https://ai-lab.example.com/v1/jobs/$JOB -H "Authorization: Bearer $KEY"<
   -H "Authorization: Bearer $KEY" -H "content-type: application/json" -o out.wav \
   -d '{"model":"local/piper","voice":"irina","input":"Привет"}'</code></pre>
 
-    <h2>Text-to-speech — XTTS (async, cloning)</h2>
-    <p><code>model=local/xtts</code> returns a job. <code>voice</code> is a cloned profile id (<code>vpc_…</code>, needs <code>voice_clone</code> scope) or a built-in speaker: <code>male</code>, <code>calm_female</code>, <code>female</code>.</p>
+    <h2>Text-to-speech — Qwen (async, cloning)</h2>
+    <p><code>model=local/qwen-tts</code> returns a job. <code>voice</code> must be a cloned profile id (<code>vpc_…</code>, needs <code>voice_clone</code> scope) — there are no built-in speakers. The retired <code>local/xtts</code> now returns 400.</p>
     <pre><code>JOB=$(curl -fsS https://ai-lab.example.com/v1/audio/speech \
   -H "Authorization: Bearer $KEY" -H "content-type: application/json" \
-  -d '{"model":"local/xtts","voice":"female","input":"Привет","language":"ru"}' \
+  -d '{"model":"local/qwen-tts","voice":"vpc_Em2nVMd9_Hhr","input":"Привет","language":"ru"}' \
   | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 # when status == succeeded:
 curl -fsS https://ai-lab.example.com/v1/jobs/$JOB/output -H "Authorization: Bearer $KEY" -o out.wav</code></pre>
-    <p>Optional tuning: <code>speed</code> (0.5–2), <code>temperature</code> (0–1), <code>repetition_penalty</code>.</p>
+    <p><code>speed</code>, <code>temperature</code> and <code>repetition_penalty</code> are accepted but ignored — they were XTTS knobs with no Qwen equivalent.</p>
 
     <h2>Voice profiles (cloning source)</h2>
     <pre><code># upload a 3–30s reference clip

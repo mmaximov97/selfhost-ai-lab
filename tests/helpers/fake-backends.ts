@@ -184,6 +184,66 @@ export async function makeFakeLlamaServer() {
   };
 }
 
+interface FakeS1MiniRequest {
+  model: string;
+  temperature?: number;
+  messages: Array<{ role: string; content: string }>;
+}
+
+interface FakeS1MiniOptions {
+  status?: number;
+  networkError?: boolean;
+  reply?: (rawText: string) => string;
+}
+
+export async function makeFakeS1MiniServer(options: FakeS1MiniOptions = {}) {
+  const baseUrl = "http://fake-s1mini.local";
+  const requests: FakeS1MiniRequest[] = [];
+
+  const restoreFetch = installFetchInterceptor(async (input, init) => {
+    const url = fetchUrl(input);
+    if (url !== `${baseUrl}/v1/chat/completions`) {
+      return undefined;
+    }
+
+    if (options.networkError) {
+      throw new TypeError("forced network failure");
+    }
+
+    const body = JSON.parse(String(init?.body ?? "{}")) as FakeS1MiniRequest;
+    requests.push(body);
+
+    if (options.status) {
+      return new Response(JSON.stringify({ error: "forced failure" }), {
+        status: options.status,
+        headers: { "content-type": "application/json" },
+      });
+    }
+
+    const rawText = body.messages[body.messages.length - 1]?.content ?? "";
+    const cleaned = options.reply ? options.reply(rawText) : rawText;
+
+    return jsonResponse({
+      id: "chatcmpl_fake",
+      object: "chat.completion",
+      created: 1,
+      model: body.model,
+      choices: [{ index: 0, message: { role: "assistant", content: cleaned }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+    });
+  });
+
+  return {
+    app: {
+      async close() {
+        restoreFetch();
+      },
+    },
+    baseUrl,
+    requests,
+  };
+}
+
 interface FakeWhisperFile {
   filename: string;
   type: string;
@@ -333,3 +393,4 @@ export async function makeFakePiperServer(options: FakePiperOptions = {}) {
     requests,
   };
 }
+

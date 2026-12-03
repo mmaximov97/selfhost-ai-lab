@@ -1,0 +1,18 @@
+# Pinned to the exact versions built and verified on the GPU server (GTX 1660,
+# Turing/sm_75). This is not routine hygiene: the backend
+# rests on brittle measured facts —
+# torch must resolve to a build whose get_arch_list() includes sm_75, bfloat16
+# must behave as measured on this card, and attn_implementation="sdpa" must
+# stay an accepted kwarg. A future rebuild that resolves something newer can
+# silently swap in a torch/attention combination that fails with the
+# device-side `multinomial` assert seen during development. Do not unpin
+# without re-verifying synthesis on a real Turing card.
+#
+# torch must keep resolving from default PyPI — do NOT add a cu126 (or any
+# other) --index-url here; that index is what failed during development.
+qwen-tts==0.1.1
+torch==2.13.0
+fastapi==0.141.1
+uvicorn[standard]==0.52.0
+soundfile==0.14.0
+numpy==2.4.6

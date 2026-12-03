@@ -3,22 +3,22 @@ import { planChunks, parseFfmpegSilence } from "../src/jobs/audio-chunker.js";
 
 describe("planChunks", () => {
   it("returns a single chunk when audio is at or under the target window", () => {
-    expect(planChunks(90, [])).toEqual([{ index: 0, startSec: 0, endSec: 90 }]);
+    expect(planChunks(50, [])).toEqual([{ index: 0, startSec: 0, endSec: 50 }]);
   });
 
   it("hard-cuts at maxSec when no silence is near the boundary", () => {
-    expect(planChunks(300, [])).toEqual([
-      { index: 0, startSec: 0, endSec: 120 },
-      { index: 1, startSec: 120, endSec: 240 },
-      { index: 2, startSec: 240, endSec: 300 },
+    expect(planChunks(200, [])).toEqual([
+      { index: 0, startSec: 0, endSec: 70 },
+      { index: 1, startSec: 70, endSec: 140 },
+      { index: 2, startSec: 140, endSec: 200 },
     ]);
   });
 
   it("cuts on the silence point nearest the target boundary", () => {
-    expect(planChunks(300, [108, 205])).toEqual([
-      { index: 0, startSec: 0, endSec: 108 },
-      { index: 1, startSec: 108, endSec: 205 },
-      { index: 2, startSec: 205, endSec: 300 },
+    expect(planChunks(200, [65, 135])).toEqual([
+      { index: 0, startSec: 0, endSec: 65 },
+      { index: 1, startSec: 65, endSec: 135 },
+      { index: 2, startSec: 135, endSec: 200 },
     ]);
   });
 
